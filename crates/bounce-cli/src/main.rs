@@ -39,6 +39,8 @@ OUTPUT OPTIONS (apply to the preceding -o):
   --vbr Q               VBR quality (LAME 0-9, Vorbis 0-10)
   --abr                 MP3 average bitrate mode (with --bitrate)
   --aac auto|native|os  AAC encoder choice
+  --dither off|tpdf|shaped   word-length reduction dither (default tpdf; skipped when not needed)
+  --phase linear|intermediate|minimum   sample-rate conversion phase (default linear)
 
 EXAMPLES:
   bounce-cli convert master.wav -o master.flac --level 8 -o promo.mp3 --bitrate 320k
@@ -118,6 +120,9 @@ fn cmd_convert(rest: &[String]) -> Result<u8, String> {
                 exact,
                 status
             );
+            if !o.processing.is_empty() {
+                println!("     dsp: {}", o.processing.join(" | "));
+            }
             for w in &o.warnings {
                 println!("     warning: {w}");
             }

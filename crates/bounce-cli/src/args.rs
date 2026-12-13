@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use bounce_core::{AacEncoder, Bits, Format, Job, OutputSpec, Overwrite, Verify};
+use bounce_core::{AacEncoder, Bits, DitherMode, Format, Job, OutputSpec, Overwrite, Phase, Verify};
 
 pub struct Convert {
     pub job: Job,
@@ -61,7 +61,7 @@ pub fn parse_convert(rest: &[String]) -> Result<Convert, String> {
             }
             "--json" => json = true,
             "--copy" => job.copy = true,
-            "--format" | "--bits" | "--rate" | "--level" | "--bitrate" | "--vbr" | "--aac" | "--abr" => {
+            "--format" | "--bits" | "--rate" | "--level" | "--bitrate" | "--vbr" | "--aac" | "--abr" | "--dither" | "--phase" => {
                 let o = cur.as_mut().ok_or_else(|| format!("{a} must follow an -o <output>"))?;
                 match a.as_str() {
                     "--format" => {
@@ -77,6 +77,14 @@ pub fn parse_convert(rest: &[String]) -> Result<Convert, String> {
                     "--bitrate" => o.bitrate = Some(parse_bitrate(value(&mut it, a)?)?),
                     "--vbr" => o.vbr_quality = Some(value(&mut it, a)?.parse().map_err(|_| "--vbr needs a number")?),
                     "--abr" => o.abr = true,
+                    "--dither" => {
+                        let v = value(&mut it, a)?;
+                        o.dither = Some(DitherMode::parse(v).ok_or_else(|| format!("--dither: use off, tpdf or shaped (got '{v}')"))?);
+                    }
+                    "--phase" => {
+                        let v = value(&mut it, a)?;
+                        o.phase = Phase::parse(v).ok_or_else(|| format!("--phase: use linear, intermediate or minimum (got '{v}')"))?;
+                    }
                     "--aac" => {
                         o.aac = match value(&mut it, a)?.as_str() {
                             "auto" => AacEncoder::Auto,

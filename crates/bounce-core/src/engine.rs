@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bounce_codec::{ApeEncoder, AudioBuf, Decoder, Encoder, EncoderParams, SampleSpec, StreamInfo};
+use bounce_dsp::dither::{DitherMode, Ditherer};
 use bounce_dsp::quant::{Quantizer, Target};
+use bounce_dsp::resample::{Phase, Resampler};
 
 use crate::atomic::{same_file, AtomicOutput};
 use crate::format::{AacEncoder, Bits, Format};
@@ -60,6 +62,10 @@ pub struct OutputSpec {
     pub vbr_quality: Option<f64>,
     pub abr: bool,
     pub aac: AacEncoder,
+    /// Word-length reduction dither (default TPDF; only applied when precision is actually reduced).
+    pub dither: Option<DitherMode>,
+    /// Sample-rate conversion phase response.
+    pub phase: Phase,
 }
 
 impl OutputSpec {
@@ -116,6 +122,8 @@ pub struct OutputReport {
     pub clipped_samples: u64,
     /// AAC/MP4: (priming, padding) written to the edit list + iTunSMPB.
     pub gapless: Option<(u64, u64)>,
+    /// Human-readable DSP chain actually applied (e.g. "soxr 96000->44100 Hz linear", "TPDF dither to 16-bit").
+    pub processing: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -380,6 +388,7 @@ fn run_copy(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
             bit_exact: None,
             clipped_samples: 0,
             gapless: None,
+            processing: vec!["stream copy (no re-encode)".into()],
             warnings: Vec::new(),
         };
         let res = (|| -> Result<Option<AtomicOutput>, String> {
@@ -475,6 +484,7 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
             bit_exact: None,
             clipped_samples: 0,
             gapless: None,
+            processing: Vec::new(),
             warnings: Vec::new(),
         };
         let plan = (|| -> Result<Option<Plan>, String> {
@@ -494,8 +504,8 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
             }
             let want_rate = spec.sample_rate.unwrap_or(src.sample_rate);
             let rate = format.pick_rate(codec, want_rate);
-            if rate != src.sample_rate {
-                return Err(format!("{} needs {} Hz but the source is {} Hz; sample-rate conversion is not wired in yet", format.name(), rate, src.sample_rate));
+            if rate != want_rate {
+                rep.warnings.push(format!("{} does not support {want_rate} Hz; using {rate} Hz", format.name()));
             }
             rep.codec = codec.to_string();
             rep.bits = bits;
@@ -576,14 +586,23 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
             let params = encoder_params(&plan, &src);
             Encoder::open(plan.atomic.tmp(), &params).map(Sink::Av)
         };
+        let dsp = match build_dsp(&plan, &src, ch) {
+            Ok((d, notes)) => {
+                reports[plan.idx].processing = notes;
+                d
+            }
+            Err(e) => {
+                reports[plan.idx].status = OutputStatus::Failed(e);
+                continue;
+            }
+        };
         match opened_sink {
             Ok(enc) => {
                 let (tx, rx) = sync_channel::<Msg>(CHANNEL_DEPTH);
                 let want_hash = plan.format.lossless() && job.verify == Verify::Exact;
-                let target = quant_target(plan.bits);
                 let channels = ch;
                 handles.push(std::thread::Builder::new().name(format!("bounce-out-{}", plan.idx)).spawn(move || {
-                    branch_main(rx, enc, target, channels, want_hash)
+                    branch_main(rx, enc, dsp, channels, want_hash)
                 }).expect("spawn branch"));
                 senders.push((plan.idx, tx));
                 opened.push(plan);
@@ -730,6 +749,75 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
     })
 }
 
+/// Final word-length stage of a branch.
+enum WordLen {
+    /// Exact grid rounding (identity for on-grid input; float targets).
+    Plain(Quantizer),
+    /// TPDF / noise-shaped dither + quantisation.
+    Dither(Ditherer),
+}
+
+impl WordLen {
+    fn process(&mut self, ch: usize, x: &mut [f64]) {
+        match self {
+            WordLen::Plain(q) => q.process(x),
+            WordLen::Dither(d) => d.process(ch, x),
+        }
+    }
+    fn clipped(&self) -> u64 {
+        match self {
+            WordLen::Plain(q) => q.clipped,
+            WordLen::Dither(d) => d.clipped,
+        }
+    }
+}
+
+/// Per-output DSP chain: [SRC] -> word length. (Gain / limiter stages join in Slice 1d.)
+struct BranchDsp {
+    rs: Option<Resampler>,
+    wl: WordLen,
+}
+
+/// Decides the DSP chain for one output and describes it for the report.
+/// Auto-bypass: integer output that does not reduce precision of unprocessed integer input is plain
+/// (identity) rounding, so it stays bit-exact; dither is applied only when precision really drops.
+fn build_dsp(plan: &Plan, src: &StreamInfo, ch: usize) -> Result<(BranchDsp, Vec<String>), String> {
+    let mut notes = Vec::new();
+    let rs = if plan.rate != src.sample_rate {
+        notes.push(format!("soxr {} -> {} Hz, {:?} phase, 32-bit precision", src.sample_rate, plan.rate, plan.spec.phase));
+        Some(Resampler::new(src.sample_rate, plan.rate, ch, plan.spec.phase)?)
+    } else {
+        None
+    };
+    let processed = rs.is_some();
+    let wl = match plan.bits.and_then(|b| b.int_bits()) {
+        Some(bits) => {
+            let on_grid = !processed
+                && !src.is_lossy
+                && src.sample_kind == bounce_codec::SampleKind::Int
+                && src.bits_per_raw > 0
+                && src.bits_per_raw <= bits;
+            let mode = plan.spec.dither.unwrap_or(DitherMode::Tpdf);
+            if on_grid {
+                notes.push(format!("{}-bit passthrough (no dither needed)", bits));
+                WordLen::Plain(Quantizer::new(Target::Int(bits)))
+            } else if mode == DitherMode::Off {
+                notes.push(format!("plain rounding to {bits}-bit (dither off)"));
+                WordLen::Plain(Quantizer::new(Target::Int(bits)))
+            } else {
+                let d = Ditherer::new(mode, bits, ch, plan.rate, 0xB0C3_0000 + plan.idx as u64);
+                notes.push(match d.mode() {
+                    DitherMode::Shaped => format!("E-weighted noise-shaped TPDF dither to {bits}-bit"),
+                    _ => format!("TPDF dither to {bits}-bit"),
+                });
+                WordLen::Dither(d)
+            }
+        }
+        None => WordLen::Plain(Quantizer::new(quant_target(plan.bits))),
+    };
+    Ok((BranchDsp { rs, wl }, notes))
+}
+
 /// Where a branch's samples go: an FFmpeg encoder+muxer, or the Monkey's Audio SDK.
 enum Sink {
     Av(Encoder),
@@ -737,10 +825,10 @@ enum Sink {
 }
 
 impl Sink {
-    fn write_buf(&mut self, b: &AudioBuf) -> bounce_codec::Result<()> {
+    fn write(&mut self, planes: &[&[f64]], n: usize) -> bounce_codec::Result<()> {
         match self {
-            Sink::Av(e) => e.write_buf(b),
-            Sink::Ape(e) => e.write_buf(b),
+            Sink::Av(e) => e.write(planes, n),
+            Sink::Ape(e) => e.write(planes, n),
         }
     }
     fn finish(self) -> bounce_codec::Result<()> {
@@ -751,43 +839,79 @@ impl Sink {
     }
 }
 
-fn branch_main(rx: Receiver<Msg>, mut enc: Sink, target: Target, ch: usize, want_hash: bool) -> BranchResult {
-    let mut q = Quantizer::new(target);
+/// Word-length stage + hash + encode for `n` frames of `planes`.
+fn emit(wl: &mut WordLen, hash: &mut Option<SampleHash>, enc: &mut Sink, planes: &mut [Vec<f64>], n: usize) -> Result<(), String> {
+    if n == 0 {
+        return Ok(());
+    }
+    for (c, p) in planes.iter_mut().enumerate() {
+        wl.process(c, &mut p[..n]);
+    }
+    if let Some(h) = hash.as_mut() {
+        h.update(planes, n);
+    }
+    let refs: Vec<&[f64]> = planes.iter().map(|p| &p[..n]).collect();
+    enc.write(&refs, n).map_err(|e| format!("encode: {e}"))
+}
+
+fn branch_main(rx: Receiver<Msg>, mut enc: Sink, mut dsp: BranchDsp, ch: usize, want_hash: bool) -> BranchResult {
     let mut hash = want_hash.then(|| SampleHash::new(ch));
-    let mut work = AudioBuf::new(ch, CHUNK_FRAMES);
+    let mut work: Vec<Vec<f64>> = vec![vec![0.0; CHUNK_FRAMES]; ch];
+    let mut rsout: Vec<Vec<f64>> = Vec::new();
     let mut written = 0u64;
     let frame_size = match &enc {
         Sink::Av(e) => e.info().frame_size,
         Sink::Ape(_) => 0,
     };
+    let fail = |written: u64, dsp: &BranchDsp, e: String| BranchResult {
+        frames_written: written,
+        clipped: dsp.wl.clipped(),
+        error: Some(e),
+        frame_size,
+        ..Default::default()
+    };
     loop {
         match rx.recv() {
             Ok(Msg::Chunk(c)) => {
-                work.ensure(ch, c.frames);
-                work.frames = c.frames;
-                for (dst, src) in work.planes.iter_mut().zip(&c.planes) {
-                    dst[..c.frames].copy_from_slice(&src[..c.frames]);
+                let n = c.frames;
+                let r = if let Some(rs) = dsp.rs.as_mut() {
+                    let ins: Vec<&[f64]> = c.planes.iter().map(|p| &p[..n]).collect();
+                    match rs.process(&ins, n, &mut rsout) {
+                        Ok(m) => emit(&mut dsp.wl, &mut hash, &mut enc, &mut rsout, m).map(|_| m),
+                        Err(e) => Err(format!("resample: {e}")),
+                    }
+                } else {
+                    for (dst, src) in work.iter_mut().zip(&c.planes) {
+                        if dst.len() < n {
+                            dst.resize(n, 0.0);
+                        }
+                        dst[..n].copy_from_slice(&src[..n]);
+                    }
+                    emit(&mut dsp.wl, &mut hash, &mut enc, &mut work, n).map(|_| n)
+                };
+                match r {
+                    Ok(m) => written += m as u64,
+                    Err(e) => return fail(written, &dsp, e),
                 }
-                for p in work.planes.iter_mut() {
-                    q.process(&mut p[..c.frames]);
-                }
-                if let Some(h) = hash.as_mut() {
-                    h.update(&work.planes, work.frames);
-                }
-                if let Err(e) = enc.write_buf(&work) {
-                    return BranchResult { frames_written: written, clipped: q.clipped, error: Some(format!("encode: {e}")), frame_size, ..Default::default() };
-                }
-                written += c.frames as u64;
             }
             Ok(Msg::End) => {
+                if let Some(rs) = dsp.rs.as_mut() {
+                    match rs.flush(&mut rsout) {
+                        Ok(m) => match emit(&mut dsp.wl, &mut hash, &mut enc, &mut rsout, m) {
+                            Ok(()) => written += m as u64,
+                            Err(e) => return fail(written, &dsp, e),
+                        },
+                        Err(e) => return fail(written, &dsp, format!("resample flush: {e}")),
+                    }
+                }
                 return match enc.finish() {
-                    Ok(()) => BranchResult { frames_written: written, hash, clipped: q.clipped, frame_size, ..Default::default() },
-                    Err(e) => BranchResult { frames_written: written, clipped: q.clipped, error: Some(format!("finish: {e}")), frame_size, ..Default::default() },
+                    Ok(()) => BranchResult { frames_written: written, hash, clipped: dsp.wl.clipped(), frame_size, ..Default::default() },
+                    Err(e) => fail(written, &dsp, format!("finish: {e}")),
                 };
             }
             Err(_) => {
                 // Disconnected without End: cancelled or decode failure. Drop the encoder unfinished.
-                return BranchResult { frames_written: written, clipped: q.clipped, cancelled: true, frame_size, ..Default::default() };
+                return BranchResult { frames_written: written, clipped: dsp.wl.clipped(), cancelled: true, frame_size, ..Default::default() };
             }
         }
     }

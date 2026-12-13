@@ -12,4 +12,6 @@ pub mod w64;
 
 pub use engine::{open_input, run, Job, JobControl, JobReport, OutputReport, OutputSpec, OutputStatus, Overwrite, Verify};
 pub use bounce_codec::{probe_streams, StreamEntry};
+pub use bounce_dsp::dither::DitherMode;
+pub use bounce_dsp::resample::Phase;
 pub use format::{AacEncoder, Bits, Format};

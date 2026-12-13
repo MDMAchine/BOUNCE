@@ -4,4 +4,6 @@
 
 //! BOUNCE DSP building blocks. All processing is planar f64.
 
+pub mod dither;
 pub mod quant;
+pub mod resample;

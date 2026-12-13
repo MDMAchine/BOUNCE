@@ -57,7 +57,7 @@ pub fn report(r: &JobReport) -> String {
                 OutputStatus::Cancelled => ("cancelled", String::new()),
             };
             format!(
-                "{{\"path\":{},\"format\":{},\"codec\":{},\"bits\":{},\"sample_rate\":{},\"status\":{},\"detail\":{},\"frames_written\":{},\"frames_verified\":{},\"bit_exact\":{},\"clipped_samples\":{},\"warnings\":{}}}",
+                "{{\"path\":{},\"format\":{},\"codec\":{},\"bits\":{},\"sample_rate\":{},\"status\":{},\"detail\":{},\"frames_written\":{},\"frames_verified\":{},\"bit_exact\":{},\"clipped_samples\":{},\"processing\":{},\"warnings\":{}}}",
                 esc(&o.path.to_string_lossy()),
                 o.format.map(|f| esc(f.name())).unwrap_or_else(|| "null".into()),
                 esc(&o.codec),
@@ -69,6 +69,7 @@ pub fn report(r: &JobReport) -> String {
                 opt(o.frames_verified),
                 opt(o.bit_exact),
                 o.clipped_samples,
+                strs(&o.processing),
                 strs(&o.warnings)
             )
         })
