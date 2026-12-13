@@ -60,6 +60,7 @@ pub fn parse_convert(rest: &[String]) -> Result<Convert, String> {
                 }
             }
             "--json" => json = true,
+            "--copy" => job.copy = true,
             "--format" | "--bits" | "--rate" | "--level" | "--bitrate" | "--vbr" | "--aac" | "--abr" => {
                 let o = cur.as_mut().ok_or_else(|| format!("{a} must follow an -o <output>"))?;
                 match a.as_str() {

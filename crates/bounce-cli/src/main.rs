@@ -23,6 +23,7 @@ USAGE:
 
 JOB OPTIONS (before the first -o):
   --stream N            use the Nth audio stream (0-based)
+  --copy                stream copy: no re-encode (container from output extension)
   --overwrite           replace existing outputs (needed for in-place conversion)
   --skip-existing       skip outputs that already exist (default)
   --fail-existing       treat an existing output as an error

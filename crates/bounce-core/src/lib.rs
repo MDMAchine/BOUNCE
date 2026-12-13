@@ -7,7 +7,9 @@
 pub mod atomic;
 pub mod engine;
 pub mod format;
+pub mod mp4;
 pub mod w64;
 
-pub use engine::{run, Job, JobControl, JobReport, OutputReport, OutputSpec, OutputStatus, Overwrite, Verify};
+pub use engine::{open_input, run, Job, JobControl, JobReport, OutputReport, OutputSpec, OutputStatus, Overwrite, Verify};
+pub use bounce_codec::{probe_streams, StreamEntry};
 pub use format::{AacEncoder, Bits, Format};

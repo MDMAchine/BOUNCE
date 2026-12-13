@@ -76,6 +76,8 @@ pub struct Job {
     pub outputs: Vec<OutputSpec>,
     pub overwrite: Overwrite,
     pub verify: Verify,
+    /// Stream copy: move the picked audio stream's packets into each output container, no re-encode.
+    pub copy: bool,
 }
 
 /// Cancellation + progress shared with the caller (UI, CLI, tests).
@@ -112,6 +114,8 @@ pub struct OutputReport {
     pub frames_verified: Option<u64>,
     pub bit_exact: Option<bool>,
     pub clipped_samples: u64,
+    /// AAC/MP4: (priming, padding) written to the edit list + iTunSMPB.
+    pub gapless: Option<(u64, u64)>,
     pub warnings: Vec<String>,
 }
 
@@ -194,12 +198,34 @@ enum Msg {
     End,
 }
 
+#[derive(Default)]
 struct BranchResult {
     frames_written: u64,
     hash: Option<SampleHash>,
     clipped: u64,
     error: Option<String>,
     cancelled: bool,
+    /// Encoder frame length (AAC 1024, MP3 1152, ...); 0 for variable/unknown.
+    frame_size: u32,
+}
+
+/// Opens a decoder and applies container-declared gapless trims FFmpeg itself ignores: for AAC in MP4,
+/// the edit list's exact sample count caps the stream (FFmpeg trims only the start priming).
+pub fn open_input(path: &Path, ordinal: Option<usize>) -> bounce_codec::Result<Decoder> {
+    let mut d = Decoder::open(path, ordinal)?;
+    let i = d.info();
+    if i.format.contains("mp4") && i.codec == "aac" && i.audio_stream_count == 1 {
+        if let Ok(Some((_priming, samples))) = crate::mp4::read_gapless(path) {
+            let plausible = match i.total_frames {
+                Some(t) => samples <= t + 4096 && samples + 4096 >= t.saturating_sub(4096),
+                None => true,
+            };
+            if plausible {
+                d.set_frame_limit(samples);
+            }
+        }
+    }
+    Ok(d)
 }
 
 /// Default output sample format for `format` given the source.
@@ -268,7 +294,151 @@ fn encoder_params(p: &Plan, src: &StreamInfo) -> EncoderParams {
     if p.spec.abr && p.codec == "libmp3lame" {
         ep.codec_opts.push(("abr".into(), "1".into()));
     }
+    // Lossy defaults when the user gave neither a bitrate nor a quality.
+    if ep.bit_rate.is_none() && ep.vbr_quality.is_none() {
+        match p.codec {
+            "libmp3lame" => ep.vbr_quality = Some(0.0), // LAME V0
+            "aac" => ep.bit_rate = Some(256_000),
+            "aac_mf" => ep.bit_rate = Some(192_000),
+            "libopus" => ep.bit_rate = Some(160_000),
+            "libvorbis" => ep.vbr_quality = Some(6.0),
+            "ac3" => ep.bit_rate = Some(if src.channels > 2 { 448_000 } else { 384_000 }),
+            _ => {}
+        }
+    }
+    if p.format.muxer() == Some("ipod") {
+        // Sample-exact edit lists (FFmpeg's default movie timescale is 1/1000 s).
+        ep.format_opts.push(("movie_timescale".into(), p.rate.to_string()));
+    }
     ep
+}
+
+/// Muxer for a stream-copy output, from an explicit format or the file extension.
+fn copy_muxer(spec: &OutputSpec) -> Option<&'static str> {
+    if let Some(f) = spec.format {
+        return f.muxer();
+    }
+    let ext = spec.path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "m4a" | "m4b" => "ipod",
+        "mp4" => "mp4",
+        "mka" | "mkv" => "matroska",
+        "webm" => "webm",
+        "flac" => "flac",
+        "ogg" | "oga" => "ogg",
+        "opus" => "opus",
+        "mp3" => "mp3",
+        "ac3" => "ac3",
+        "aac" | "adts" => "adts",
+        "wav" => "wav",
+        "w64" => "w64",
+        "wv" => "wv",
+        "caf" => "caf",
+        "aif" | "aiff" => "aiff",
+        _ => return None,
+    })
+}
+
+/// Decodes stream `ordinal` of `path` fully: (frames, per-channel sample hash). Deliberately RAW
+/// (no container gapless trim): copy-verify proves packet fidelity, and a target container may declare
+/// an end trim (MP4 edit list) that the source container (e.g. MKV) could not express.
+fn decode_hash(path: &Path, ordinal: Option<usize>) -> Result<(u64, SampleHash, u16), String> {
+    let mut d = Decoder::open(path, ordinal).map_err(|e| e.to_string())?;
+    let ch = d.info().channels as usize;
+    let mut buf = AudioBuf::new(ch, CHUNK_FRAMES);
+    let mut h = SampleHash::new(ch);
+    let mut frames = 0u64;
+    loop {
+        let n = d.read(&mut buf, CHUNK_FRAMES).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf.planes, n);
+        frames += n as u64;
+    }
+    Ok((frames, h, ch as u16))
+}
+
+/// Stream copy: packets of the picked audio stream go into each output container untouched.
+fn run_copy(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
+    let t0 = Instant::now();
+    let probe = open_input(&job.input, job.stream).map_err(|e| EngineError::Open(e.to_string()))?;
+    let src = probe.info().clone();
+    drop(probe);
+    let mut reports = Vec::new();
+    let mut src_decoded: Option<(u64, SampleHash)> = None;
+    for spec in &job.outputs {
+        let mut rep = OutputReport {
+            path: spec.path.clone(),
+            format: spec.format.or_else(|| Format::from_path(&spec.path)),
+            codec: format!("{} (copy)", src.codec),
+            bits: None,
+            sample_rate: src.sample_rate,
+            status: OutputStatus::Written,
+            frames_written: 0,
+            frames_verified: None,
+            bit_exact: None,
+            clipped_samples: 0,
+            gapless: None,
+            warnings: Vec::new(),
+        };
+        let res = (|| -> Result<Option<AtomicOutput>, String> {
+            if ctl.cancelled() {
+                return Err("cancelled".into());
+            }
+            let muxer = copy_muxer(spec).ok_or_else(|| format!("cannot tell the container from '{}'", spec.path.display()))?;
+            if spec.path.exists() {
+                match job.overwrite {
+                    Overwrite::Skip => {
+                        rep.status = OutputStatus::Skipped("target exists".into());
+                        return Ok(None);
+                    }
+                    Overwrite::Fail => return Err("target exists (use --overwrite to replace it)".into()),
+                    Overwrite::Replace => {}
+                }
+            }
+            if same_file(&job.input, &spec.path) {
+                return Err("stream copy cannot write over its own input".into());
+            }
+            let atomic = AtomicOutput::new(&spec.path).map_err(|e| format!("prepare output: {e}"))?;
+            bounce_codec::remux_stream(&job.input, src.stream_index, atomic.tmp(), muxer).map_err(|e| e.to_string())?;
+            if job.verify != Verify::Off {
+                if src_decoded.is_none() {
+                    let (n, h, _) = decode_hash(&job.input, job.stream)?;
+                    src_decoded = Some((n, h));
+                }
+                let (want_n, want_h) = src_decoded.as_ref().unwrap();
+                let (n, h, _) = decode_hash(atomic.tmp(), None)?;
+                rep.frames_written = n;
+                rep.frames_verified = Some(n);
+                rep.bit_exact = Some(h.0 == want_h.0 && n == *want_n);
+                if rep.bit_exact != Some(true) {
+                    return Err(format!("verify: copy decodes to {n} frames vs source {want_n} (hash match {})", h.0 == want_h.0));
+                }
+            }
+            Ok(Some(atomic))
+        })();
+        match res {
+            Ok(Some(atomic)) => match atomic.commit() {
+                Ok(_) => rep.status = OutputStatus::Written,
+                Err(e) => rep.status = OutputStatus::Failed(format!("commit: {e}")),
+            },
+            Ok(None) => {}
+            Err(e) if e == "cancelled" => rep.status = OutputStatus::Cancelled,
+            Err(e) => rep.status = OutputStatus::Failed(e),
+        }
+        reports.push(rep);
+    }
+    Ok(JobReport {
+        input: job.input.clone(),
+        frames_decoded: src_decoded.as_ref().map_or(0, |s| s.0),
+        source: Some(src),
+        decode_passes: 0,
+        decode_errors: 0,
+        outputs: reports,
+        elapsed_s: t0.elapsed().as_secs_f64(),
+        warnings: vec!["stream copy: no re-encode; decoding was used only to verify".into()],
+    })
 }
 
 /// Runs one job to completion (or cancellation). Never leaves a partial file at a target path.
@@ -277,7 +447,10 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
     if job.outputs.is_empty() {
         return Err(EngineError::Usage("job has no outputs".into()));
     }
-    let mut decoder = Decoder::open(&job.input, job.stream).map_err(|e| EngineError::Open(e.to_string()))?;
+    if job.copy {
+        return run_copy(job, ctl);
+    }
+    let mut decoder = open_input(&job.input, job.stream).map_err(|e| EngineError::Open(e.to_string()))?;
     let src = decoder.info().clone();
     let ch = src.channels as usize;
     ctl.frames_total.store(src.total_frames.unwrap_or(0), Ordering::Relaxed);
@@ -301,6 +474,7 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
             frames_verified: None,
             bit_exact: None,
             clipped_samples: 0,
+            gapless: None,
             warnings: Vec::new(),
         };
         let plan = (|| -> Result<Option<Plan>, String> {
@@ -462,13 +636,10 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
     drop(live); // disconnect: branches without End abort
     let frames_decoded = decoder.frames_out();
     let decode_errors = decoder.decode_errors();
-    let results: Vec<BranchResult> = handles.into_iter().map(|h| h.join().unwrap_or_else(|_| BranchResult {
-        frames_written: 0,
-        hash: None,
-        clipped: 0,
-        error: Some("output thread panicked".into()),
-        cancelled: false,
-    })).collect();
+    let results: Vec<BranchResult> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap_or_else(|_| BranchResult { error: Some("output thread panicked".into()), ..Default::default() }))
+        .collect();
     drop(decoder); // close the source BEFORE any rename (in-place safety on Windows)
 
     // ---- verify + commit
@@ -490,6 +661,16 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
         if let Some(e) = res.error {
             rep.status = OutputStatus::Failed(e);
             continue;
+        }
+        if plan.format == Format::Aac {
+            // AAC-LC frames are always 1024 samples (aac_mf reports no fixed frame size).
+            match crate::mp4::fix_aac_gapless(plan.atomic.tmp(), res.frames_written, 1024) {
+                Ok((priming, padding)) => rep.gapless = Some((priming, padding)),
+                Err(e) => {
+                    rep.status = OutputStatus::Failed(format!("gapless fix-up: {e}"));
+                    continue;
+                }
+            }
         }
         if plan.format == Format::W64 {
             if let Some(b) = plan.bits {
@@ -575,6 +756,10 @@ fn branch_main(rx: Receiver<Msg>, mut enc: Sink, target: Target, ch: usize, want
     let mut hash = want_hash.then(|| SampleHash::new(ch));
     let mut work = AudioBuf::new(ch, CHUNK_FRAMES);
     let mut written = 0u64;
+    let frame_size = match &enc {
+        Sink::Av(e) => e.info().frame_size,
+        Sink::Ape(_) => 0,
+    };
     loop {
         match rx.recv() {
             Ok(Msg::Chunk(c)) => {
@@ -590,19 +775,19 @@ fn branch_main(rx: Receiver<Msg>, mut enc: Sink, target: Target, ch: usize, want
                     h.update(&work.planes, work.frames);
                 }
                 if let Err(e) = enc.write_buf(&work) {
-                    return BranchResult { frames_written: written, hash: None, clipped: q.clipped, error: Some(format!("encode: {e}")), cancelled: false };
+                    return BranchResult { frames_written: written, clipped: q.clipped, error: Some(format!("encode: {e}")), frame_size, ..Default::default() };
                 }
                 written += c.frames as u64;
             }
             Ok(Msg::End) => {
                 return match enc.finish() {
-                    Ok(()) => BranchResult { frames_written: written, hash, clipped: q.clipped, error: None, cancelled: false },
-                    Err(e) => BranchResult { frames_written: written, hash: None, clipped: q.clipped, error: Some(format!("finish: {e}")), cancelled: false },
+                    Ok(()) => BranchResult { frames_written: written, hash, clipped: q.clipped, frame_size, ..Default::default() },
+                    Err(e) => BranchResult { frames_written: written, clipped: q.clipped, error: Some(format!("finish: {e}")), frame_size, ..Default::default() },
                 };
             }
             Err(_) => {
                 // Disconnected without End: cancelled or decode failure. Drop the encoder unfinished.
-                return BranchResult { frames_written: written, hash: None, clipped: q.clipped, error: None, cancelled: true };
+                return BranchResult { frames_written: written, clipped: q.clipped, cancelled: true, frame_size, ..Default::default() };
             }
         }
     }
@@ -610,7 +795,7 @@ fn branch_main(rx: Receiver<Msg>, mut enc: Sink, target: Target, ch: usize, want
 
 /// Re-decodes a finished file: frame count and (optionally) the per-channel sample hash.
 fn verify_file(path: &Path, ch: usize, want_hash: Option<&SampleHash>) -> Result<(u64, Option<SampleHash>), String> {
-    let mut d = Decoder::open(path, None).map_err(|e| e.to_string())?;
+    let mut d = open_input(path, None).map_err(|e| e.to_string())?;
     if d.info().channels as usize != ch {
         return Err(format!("decoded {} channels, expected {ch}", d.info().channels));
     }

@@ -230,6 +230,9 @@ pub struct StreamInfo {
 pub struct Decoder {
     inner: Inner,
     info: StreamInfo,
+    /// Stop after this many frames (container-declared gapless length, e.g. an MP4 edit list).
+    limit: Option<u64>,
+    delivered: u64,
 }
 
 enum Inner {
@@ -294,6 +297,8 @@ impl Decoder {
         Ok(Self {
             inner: Inner::Ape { h, bytes: Vec::new(), bits: info.bits_per_raw, float, signed8: flags & (1 << 11) != 0, frames_out: 0 },
             info,
+            limit: None,
+            delivered: 0,
         })
     }
 
@@ -327,15 +332,36 @@ impl Decoder {
             codec: cstr_field(&si.codec_name),
             format: cstr_field(&si.format_name),
         };
-        Ok(Self { inner: Inner::Av { raw, ptrs: Vec::new() }, info })
+        Ok(Self { inner: Inner::Av { raw, ptrs: Vec::new() }, info, limit: None, delivered: 0 })
     }
 
     pub fn info(&self) -> &StreamInfo {
         &self.info
     }
 
+    /// Caps the stream at `frames` (end-of-stream gapless trim declared by the container, which
+    /// FFmpeg's MP4 demuxer does not apply). Also corrects the reported total.
+    pub fn set_frame_limit(&mut self, frames: u64) {
+        self.limit = Some(frames);
+        self.info.total_frames = Some(frames);
+    }
+
     /// Fills `buf` with up to `max` frames (buf is resized as needed). Returns frames read; 0 = EOF.
     pub fn read(&mut self, buf: &mut AudioBuf, max: usize) -> Result<usize> {
+        let max = match self.limit {
+            Some(l) => (l.saturating_sub(self.delivered)).min(max as u64) as usize,
+            None => max,
+        };
+        if max == 0 {
+            buf.frames = 0;
+            return Ok(0);
+        }
+        let n = self.read_inner(buf, max)?;
+        self.delivered += n as u64;
+        Ok(n)
+    }
+
+    fn read_inner(&mut self, buf: &mut AudioBuf, max: usize) -> Result<usize> {
         let ch = self.info.channels as usize;
         buf.ensure(ch, max);
         match &mut self.inner {
@@ -382,11 +408,9 @@ impl Decoder {
         Ok(buf.frames)
     }
 
+    /// Frames delivered to the caller (after any gapless trim).
     pub fn frames_out(&self) -> u64 {
-        match &self.inner {
-            Inner::Av { raw, .. } => unsafe { ffi::bav_dec_frames_out(*raw) as u64 },
-            Inner::Ape { frames_out, .. } => *frames_out,
-        }
+        self.delivered
     }
 
     pub fn decode_errors(&self) -> u64 {
