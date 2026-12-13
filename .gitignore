@@ -1,0 +1,6 @@
+/target/
+/_tmp/
+/third_party/ffmpeg/out/
+/app/build/
+/app/.dart_tool/
+*.part
