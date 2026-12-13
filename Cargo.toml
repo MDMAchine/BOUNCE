@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bounce-codec",
+    "crates/bounce-licgate",
+    "crates/bounce-dsp",
+    "crates/bounce-analyze",
+    "crates/bounce-core",
+    "crates/bounce-cli",
+    "crates/bounce-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+authors = ["MDMAchine"]
+repository = "https://mdmachine.audio"
+rust-version = "1.85"
+
+[workspace.dependencies]
+bounce-codec = { path = "crates/bounce-codec" }
+bounce-licgate = { path = "crates/bounce-licgate" }
+bounce-dsp = { path = "crates/bounce-dsp" }
+bounce-analyze = { path = "crates/bounce-analyze" }
+bounce-core = { path = "crates/bounce-core" }
+bounce-testkit = { path = "crates/bounce-testkit" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = 1
+
+# Tests do real DSP on real buffers; unoptimised f64 loops make them crawl.
+[profile.dev]
+opt-level = 2
+
+[profile.test]
+opt-level = 2

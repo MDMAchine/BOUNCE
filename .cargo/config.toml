@@ -1,0 +1,14 @@
+# Dev-box defaults. All are overridable from the environment (force = false).
+# Build outputs live on fast scratch so the repo stays lean.
+[build]
+target-dir = "C:/MD_FastScratch/bounce_build/target"
+jobs = 8
+
+[env]
+# Prefix produced by third_party/build_windows.ps1 (FFmpeg/LAME/soxr DLLs, import libs, headers).
+BOUNCE_DEPS_DIR = { value = "C:/MD_FastScratch/bounce_build/prefix", force = false }
+# Independent oracle decoder for tests ONLY (a GPL build on this dev box; never linked or shipped).
+BOUNCE_ORACLE_FFMPEG = { value = "C:/ffmpeg/bin/ffmpeg.exe", force = false }
+BOUNCE_ORACLE_FFMPEG_DIR = { value = "C:/ffmpeg/bin", force = false }
+# Scratch for generated test fixtures.
+BOUNCE_TEST_SCRATCH = { value = "C:/MD_FastScratch/bounce_build/testdata", force = false }

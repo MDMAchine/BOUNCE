@@ -1,0 +1,13 @@
+[package]
+name = "bounce-licgate"
+description = "LGPL licence gate for the libav* DLLs BOUNCE ships or loads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "bounce-licgate"
+path = "src/main.rs"
+
+[dependencies]

@@ -1,0 +1,10 @@
+[package]
+name = "bounce-testkit"
+description = "BOUNCE test kit: deterministic signal generator, own WAV writer, oracle decoders, measurements"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]

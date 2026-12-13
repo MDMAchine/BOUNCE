@@ -1,0 +1,24 @@
+[package]
+name = "bounce-codec"
+description = "BOUNCE FFmpeg boundary: dynamic LGPL libav* via a small C shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+links = "bounce_av"
+build = "build.rs"
+
+[features]
+default = ["ffmpeg-aac"]
+# Ship FFmpeg's LGPL native `aac` encoder (256k/320k, >48 kHz) alongside the OS encoders.
+ffmpeg-aac = []
+# Public build variant using ONLY OS AAC encoders (Media Foundation / MediaCodec). Requires DLLs
+# built with `build_windows.ps1 -OsAacOnly`; build.rs verifies the DLLs really lack `aac`.
+os-aac-only = []
+
+[dependencies]
+bounce-licgate.workspace = true
+
+[build-dependencies]
+cc = "1"
+bounce-licgate.workspace = true

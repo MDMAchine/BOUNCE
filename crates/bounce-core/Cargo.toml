@@ -1,0 +1,13 @@
+[package]
+name = "bounce-core"
+description = "BOUNCE engine: streaming decode-once fan-out, atomic writer, jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bounce-codec.workspace = true
+
+[dev-dependencies]
+bounce-testkit.workspace = true

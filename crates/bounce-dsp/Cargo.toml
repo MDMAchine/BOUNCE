@@ -1,0 +1,13 @@
+[package]
+name = "bounce-dsp"
+description = "BOUNCE DSP: soxr SRC, dither/quantisation, gain, true-peak limiter, DSD decimation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+build = "build.rs"
+
+[dependencies]
+
+[dev-dependencies]
+bounce-testkit.workspace = true
