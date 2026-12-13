@@ -1,1 +1,200 @@
-fn main() {}
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! bounce-cli: scriptable, offline BOUNCE converter.
+
+mod args;
+mod json;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use bounce_core::{run, Job, JobControl, OutputStatus};
+
+const USAGE: &str = "\
+BOUNCE command-line converter (offline, no telemetry). https://mdmachine.audio
+
+USAGE:
+  bounce-cli convert <input> [job options] -o <output> [output options] [-o <output> [output options] ...]
+  bounce-cli info <file>          stream and codec details
+  bounce-cli streams <file>       list all streams (audio track picker for video files)
+  bounce-cli libs                 codec library versions and licences in use
+
+JOB OPTIONS (before the first -o):
+  --stream N            use the Nth audio stream (0-based)
+  --overwrite           replace existing outputs (needed for in-place conversion)
+  --skip-existing       skip outputs that already exist (default)
+  --fail-existing       treat an existing output as an error
+  --verify exact|length|off   post-write verification (default exact)
+  --json                machine-readable report on stdout
+
+OUTPUT OPTIONS (apply to the preceding -o):
+  --format F            wav w64 aiff flac alac wavpack ape mp3 aac opus vorbis ac3 (default: from extension)
+  --bits B              16 24 32 f32 f64 (lossless formats)
+  --rate HZ             output sample rate
+  --level N             compression level (FLAC 0-8, default 8)
+  --bitrate R           e.g. 320k, 256000
+  --vbr Q               VBR quality (LAME 0-9, Vorbis 0-10)
+  --abr                 MP3 average bitrate mode (with --bitrate)
+  --aac auto|native|os  AAC encoder choice
+
+EXAMPLES:
+  bounce-cli convert master.wav -o master.flac --level 8 -o promo.mp3 --bitrate 320k
+  bounce-cli convert in.flac -o in.flac --bits 16 --overwrite
+";
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = argv.first() else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let rest = &argv[1..];
+    let result = match cmd.as_str() {
+        "convert" => cmd_convert(rest),
+        "info" => cmd_info(rest),
+        "streams" => cmd_streams(rest),
+        "libs" => cmd_libs(),
+        "-h" | "--help" | "help" => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+        other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("bounce-cli: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_convert(rest: &[String]) -> Result<u8, String> {
+    let parsed = args::parse_convert(rest)?;
+    let job: Job = parsed.job;
+    let ctl = JobControl::default();
+    let report = run(&job, &ctl).map_err(|e| e.to_string())?;
+    if parsed.json {
+        println!("{}", json::report(&report));
+    } else {
+        if let Some(s) = &report.source {
+            println!(
+                "source: {} [{} / {}] {} Hz, {} ch, {}",
+                report.input.display(),
+                s.format,
+                s.codec,
+                s.sample_rate,
+                s.channels,
+                if s.is_lossy { "lossy".to_string() } else { format!("{}-bit", s.bits_per_raw) }
+            );
+        }
+        for w in &report.warnings {
+            println!("warning: {w}");
+        }
+        for o in &report.outputs {
+            let status = match &o.status {
+                OutputStatus::Written => "written".to_string(),
+                OutputStatus::Skipped(r) => format!("skipped ({r})"),
+                OutputStatus::Failed(e) => format!("FAILED: {e}"),
+                OutputStatus::Cancelled => "cancelled".to_string(),
+            };
+            let exact = match o.bit_exact {
+                Some(true) => ", verified bit-exact",
+                Some(false) => ", NOT bit-exact",
+                None if o.frames_verified.is_some() => ", length verified",
+                None => "",
+            };
+            println!(
+                "  -> {} [{} {}{} {} Hz] {} frames{}: {}",
+                o.path.display(),
+                o.format.map(|f| f.name()).unwrap_or("?"),
+                o.codec,
+                o.bits.map(|b| format!(" {}", b.label())).unwrap_or_default(),
+                o.sample_rate,
+                o.frames_written,
+                exact,
+                status
+            );
+            for w in &o.warnings {
+                println!("     warning: {w}");
+            }
+        }
+        println!(
+            "decoded {} frames in {} pass(es), {:.2}s ({:.0}x realtime)",
+            report.frames_decoded,
+            report.decode_passes,
+            report.elapsed_s,
+            report.realtime_factor()
+        );
+    }
+    Ok(if report.ok() { 0 } else { 1 })
+}
+
+fn one_path(rest: &[String]) -> Result<PathBuf, String> {
+    match rest {
+        [p] => Ok(PathBuf::from(p)),
+        _ => Err("expected exactly one file path".into()),
+    }
+}
+
+fn cmd_info(rest: &[String]) -> Result<u8, String> {
+    let p = one_path(rest)?;
+    let d = bounce_codec::Decoder::open(&p, None).map_err(|e| e.to_string())?;
+    let i = d.info();
+    println!("file:        {}", p.display());
+    println!("container:   {}", i.format);
+    println!("codec:       {} ({})", i.codec, if i.is_lossless { "lossless" } else if i.is_lossy { "lossy" } else { "pcm/other" });
+    println!("rate:        {} Hz", i.sample_rate);
+    println!("channels:    {} (mask 0x{:x})", i.channels, i.channel_mask);
+    println!("bits:        {}", i.bits_per_raw);
+    println!("frames:      {}", i.total_frames.map(|f| f.to_string()).unwrap_or_else(|| "unknown".into()));
+    println!("bit rate:    {} b/s", i.bit_rate);
+    println!("audio streams in file: {}", i.audio_stream_count);
+    Ok(0)
+}
+
+fn cmd_streams(rest: &[String]) -> Result<u8, String> {
+    let p = one_path(rest)?;
+    let list = bounce_codec::probe_streams(&p).map_err(|e| e.to_string())?;
+    let mut ord = 0;
+    for s in &list {
+        if s.is_audio {
+            println!(
+                "audio #{ord}  (stream {})  {}  {} Hz  {} ch  {} kb/s  lang={} title={}",
+                s.stream_index,
+                s.codec,
+                s.sample_rate,
+                s.channels,
+                s.bit_rate / 1000,
+                if s.language.is_empty() { "-" } else { &s.language },
+                if s.title.is_empty() { "-" } else { &s.title }
+            );
+            ord += 1;
+        } else {
+            println!("other     (stream {})  {}", s.stream_index, s.codec);
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_libs() -> Result<u8, String> {
+    let r = bounce_codec::lib_report();
+    println!("avutil   {}  {}", bounce_codec::version_string(r.avutil_version), r.avutil_license);
+    println!("avcodec  {}  {}", bounce_codec::version_string(r.avcodec_version), r.avcodec_license);
+    println!("avformat {}  {}", bounce_codec::version_string(r.avformat_version), r.avformat_license);
+    println!("native aac encoder: {}", if bounce_codec::NATIVE_AAC { "included (ffmpeg-aac)" } else { "not included (os-aac-only)" });
+    for enc in ["flac", "alac", "wavpack", "libmp3lame", "aac", "aac_mf", "libopus", "libvorbis", "ac3"] {
+        println!("  encoder {enc:<11} {}", if bounce_codec::has_encoder(enc) { "yes" } else { "no" });
+    }
+    let w = bounce_codec::runtime_licence_warnings();
+    if w.is_empty() {
+        println!("licence check: pure LGPL-2.1+ (OK to redistribute)");
+    } else {
+        for x in w {
+            println!("WARNING: {x}");
+        }
+    }
+    Ok(0)
+}

@@ -48,6 +48,11 @@ to the major versions above. `bounce-cli libs` prints the versions and licences 
   - `--enable-d3d11va`, because `mfenc.c` needs the D3D11 types to compile.
   Neither affects audio behaviour or licensing.
 
+- **Monkey's Audio SDK 13.61:** built from a scratch copy with two CMake-only patches:
+  - guard the GCC-only `add_compile_options(-Wall -Wextra)` with `if(NOT MSVC)`;
+  - drop `Source/MACDll/MACDll.cpp`, the MFC DLL wrapper BOUNCE doesn't use.
+  The codec sources are unmodified.
+
 ## Android (.so)
 The Android build script (`build_android.sh`, NDK r27, `arm64-v8a` + `x86_64`) lands with Slice 4.
 Because BOUNCE is open source, relinking on Android is a full rebuild: build the `.so` files, put them in

@@ -21,7 +21,7 @@
 #>
 param(
   [string]$Root = 'C:\MD_FastScratch\bounce_build',
-  [string[]]$Stages = @('ogg','vorbis','opus','soxr','lame','ffmpeg'),
+  [string[]]$Stages = @('ogg','vorbis','opus','soxr','lame','mac','ffmpeg'),
   [int]$Jobs = 8,
   [ValidateSet('all','configure','build')][string]$FfStep = 'all',
   [switch]$Force,
@@ -78,6 +78,26 @@ foreach ($stage in $Stages) {
     'vorbis' { Build-CMake 'vorbis' "$Src\libvorbis-1.3.7" @('-DBUILD_SHARED_LIBS=OFF','-DBUILD_TESTING=OFF') }
     'opus'   { Build-CMake 'opus'   "$Src\opus-1.6.1"      @('-DBUILD_SHARED_LIBS=OFF','-DOPUS_BUILD_SHARED_LIBRARY=OFF','-DOPUS_BUILD_TESTING=OFF','-DOPUS_BUILD_PROGRAMS=OFF','-DBUILD_TESTING=OFF') }
     'soxr'   { Build-CMake 'soxr'   "$Src\soxr-0.1.3-Source" @('-DBUILD_SHARED_LIBS=ON','-DWITH_OPENMP=OFF','-DWITH_LSR_BINDINGS=OFF','-DBUILD_TESTS=OFF','-DBUILD_EXAMPLES=OFF','-DWITH_AVFFT=OFF') }
+    'mac' {
+      # Monkey's Audio SDK (BSD-3-Clause since 10.18): static library, linked into bounce-codec.
+      # Patch (documented in README): the SDK adds GCC-only -Wall -Wextra unconditionally, which MSVC
+      # rejects (D8021). Guard it with if(NOT MSVC) in a scratch copy of the tree.
+      $ms = Join-Path $Bld 'mac-src'
+      if (Test-Path $ms) { Remove-Item -Recurse -Force $ms }
+      Copy-Item -Recurse "$Src\mac" $ms
+      $cm = Join-Path $ms 'CMakeLists.txt'
+      # Second patch: drop Source/MACDll/MACDll.cpp (the SDK's own MFC-based DLL wrapper; needs afxwin.h,
+      # which Build Tools does not ship, and BOUNCE does not use it: we call IAPECompress directly).
+      (Get-Content $cm) | Where-Object { $_ -notmatch 'Source/MACDll/MACDll\.cpp' } | ForEach-Object {
+        if ($_ -match '^\s*add_compile_options\(-Wall -Wextra\)') { "if(NOT MSVC)`n  $($_.Trim())`nendif()" } else { $_ }
+      } | Set-Content -Encoding ascii $cm
+      Build-CMake 'mac' $ms @('-DBUILD_SHARED=OFF','-DBUILD_UTIL=OFF')
+      $lib = Get-ChildItem (Join-Path $Bld 'mac') -Recurse -Filter 'MAC.lib' | Select-Object -First 1
+      if (-not $lib) { throw 'MAC.lib not produced' }
+      Copy-Item $lib.FullName "$Prefix\lib\MAC.lib" -Force
+      New-Item -ItemType Directory -Force "$Prefix\include\mac" | Out-Null
+      Copy-Item "$Src\mac\Shared\*.h" "$Prefix\include\mac\" -Force
+    }
     'lame' {
       # LAME 3.100 via its own Makefile.MSVC, built in a scratch copy so the pristine tree stays untouched.
       $lb = Join-Path $Bld 'lame'

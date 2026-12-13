@@ -1,1 +1,13 @@
-// placeholder
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! BOUNCE engine.
+
+pub mod atomic;
+pub mod engine;
+pub mod format;
+pub mod w64;
+
+pub use engine::{run, Job, JobControl, JobReport, OutputReport, OutputSpec, OutputStatus, Overwrite, Verify};
+pub use format::{AacEncoder, Bits, Format};

@@ -614,6 +614,16 @@ int bav_enc_open(const BavEncParams *p, BavEncoder **out, char *err, int errlen)
     }
     if ((ret = leftover_opts(copts, "codec", err, errlen)) < 0)
         goto fail;
+    /* Never let an encoder silently lower the word length we asked for (FFmpeg's FLAC encoder drops
+     * 32-bit to 24-bit unless strict=experimental; ALAC only does 16/24). */
+    if (p->sample_kind == 0 && e->ctx->bits_per_raw_sample > 0 && e->ctx->bits_per_raw_sample < p->bits) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "%s would store only %d of the requested %d bits", codec->name,
+                 e->ctx->bits_per_raw_sample, p->bits);
+        ret = AVERROR(EINVAL);
+        set_err(err, errlen, buf, 0);
+        goto fail;
+    }
 
     e->st = avformat_new_stream(e->fmt, NULL);
     if (!e->st) {

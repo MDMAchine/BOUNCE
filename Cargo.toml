@@ -15,8 +15,6 @@ version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
 authors = ["MDMAchine"]
-repository = "https://mdmachine.audio"
-rust-version = "1.85"
 
 [workspace.dependencies]
 bounce-codec = { path = "crates/bounce-codec" }

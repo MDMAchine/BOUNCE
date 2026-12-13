@@ -12,3 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 bounce-core.workspace = true
+bounce-codec.workspace = true
+
+[dev-dependencies]
+bounce-testkit.workspace = true

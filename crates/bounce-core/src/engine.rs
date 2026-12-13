@@ -1,0 +1,631 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The BOUNCE job engine: decode ONCE, fan out to N outputs.
+//!
+//! ```text
+//! decoder thread --chunk (Arc, 16384 frames)--> bounded channel (8) --> branch 1: stages -> quantize -> encoder -> .bounce.tmp
+//!                                           \--> bounded channel (8) --> branch 2: ...
+//! ```
+//! Peak memory per job ~ chunk x channels x 8 B x (channel capacity + 2) x branches, independent of
+//! file length. Backpressure: the slowest encoder sets the pace. After every branch finishes, the
+//! source decoder is closed, each tmp file is verified (frame count; bit-exact hash for lossless),
+//! flushed and atomically renamed over its target.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
+use std::time::Instant;
+
+use bounce_codec::{ApeEncoder, AudioBuf, Decoder, Encoder, EncoderParams, SampleSpec, StreamInfo};
+use bounce_dsp::quant::{Quantizer, Target};
+
+use crate::atomic::{same_file, AtomicOutput};
+use crate::format::{AacEncoder, Bits, Format};
+
+pub const CHUNK_FRAMES: usize = 16384;
+pub const CHANNEL_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overwrite {
+    /// Skip outputs whose target already exists (resume-friendly batch default).
+    #[default]
+    Skip,
+    /// Replace existing targets (atomically). Required for in-place conversion.
+    Replace,
+    /// Treat an existing target as an error.
+    Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Verify {
+    Off,
+    /// Re-decode the finished file and compare its frame count with what was encoded.
+    Length,
+    /// Length check plus, for lossless outputs, a bit-exact sample hash comparison.
+    #[default]
+    Exact,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OutputSpec {
+    pub path: PathBuf,
+    pub format: Option<Format>,
+    pub bits: Option<Bits>,
+    pub sample_rate: Option<u32>,
+    pub compression: Option<i32>,
+    pub bitrate: Option<u64>,
+    pub vbr_quality: Option<f64>,
+    pub abr: bool,
+    pub aac: AacEncoder,
+}
+
+impl OutputSpec {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), ..Default::default() }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Job {
+    pub input: PathBuf,
+    /// Nth audio stream (0-based); None = best stream.
+    pub stream: Option<usize>,
+    pub outputs: Vec<OutputSpec>,
+    pub overwrite: Overwrite,
+    pub verify: Verify,
+}
+
+/// Cancellation + progress shared with the caller (UI, CLI, tests).
+#[derive(Default)]
+pub struct JobControl {
+    pub cancel: AtomicBool,
+    pub frames_done: AtomicU64,
+    pub frames_total: AtomicU64,
+}
+
+impl JobControl {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputStatus {
+    Written,
+    Skipped(String),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutputReport {
+    pub path: PathBuf,
+    pub format: Option<Format>,
+    pub codec: String,
+    pub bits: Option<Bits>,
+    pub sample_rate: u32,
+    pub status: OutputStatus,
+    pub frames_written: u64,
+    pub frames_verified: Option<u64>,
+    pub bit_exact: Option<bool>,
+    pub clipped_samples: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobReport {
+    pub input: PathBuf,
+    pub source: Option<StreamInfo>,
+    pub frames_decoded: u64,
+    pub decode_passes: u32,
+    pub decode_errors: u64,
+    pub outputs: Vec<OutputReport>,
+    pub elapsed_s: f64,
+    pub warnings: Vec<String>,
+}
+
+impl JobReport {
+    pub fn ok(&self) -> bool {
+        self.outputs.iter().all(|o| matches!(o.status, OutputStatus::Written | OutputStatus::Skipped(_)))
+    }
+    pub fn realtime_factor(&self) -> f64 {
+        match &self.source {
+            Some(s) if self.elapsed_s > 0.0 => self.frames_decoded as f64 / s.sample_rate as f64 / self.elapsed_s,
+            _ => 0.0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum EngineError {
+    Open(String),
+    Usage(String),
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::Open(s) => write!(f, "cannot open input: {s}"),
+            EngineError::Usage(s) => write!(f, "{s}"),
+        }
+    }
+}
+impl std::error::Error for EngineError {}
+
+/// Per-channel running FNV-1a over the f64 bit patterns of every sample handed to the encoder.
+#[derive(Clone)]
+struct SampleHash(Vec<u64>);
+
+impl SampleHash {
+    fn new(ch: usize) -> Self {
+        SampleHash(vec![0xcbf2_9ce4_8422_2325; ch])
+    }
+    fn update(&mut self, planes: &[Vec<f64>], frames: usize) {
+        for (h, p) in self.0.iter_mut().zip(planes) {
+            for v in &p[..frames] {
+                // +0.0 and -0.0 decode identically from integer formats; normalise.
+                let bits = if *v == 0.0 { 0u64 } else { v.to_bits() };
+                for b in bits.to_le_bytes() {
+                    *h ^= b as u64;
+                    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+    }
+}
+
+/// Everything decided about one output before its thread starts.
+struct Plan {
+    idx: usize,
+    spec: OutputSpec,
+    format: Format,
+    codec: &'static str,
+    bits: Option<Bits>,
+    rate: u32,
+    atomic: AtomicOutput,
+    warnings: Vec<String>,
+}
+
+enum Msg {
+    Chunk(Arc<AudioBuf>),
+    End,
+}
+
+struct BranchResult {
+    frames_written: u64,
+    hash: Option<SampleHash>,
+    clipped: u64,
+    error: Option<String>,
+    cancelled: bool,
+}
+
+/// Default output sample format for `format` given the source.
+fn default_bits(format: Format, src: &StreamInfo) -> Option<Bits> {
+    if !format.lossless() {
+        return None;
+    }
+    let float_src = !matches!(src.sample_kind, bounce_codec::SampleKind::Int);
+    if src.is_lossy {
+        return Some(Bits::I16);
+    }
+    if float_src {
+        return Some(match format {
+            Format::Wav | Format::W64 | Format::Aiff | Format::WavPack => {
+                if matches!(src.sample_kind, bounce_codec::SampleKind::F64) && matches!(format, Format::Wav | Format::W64) {
+                    Bits::F64
+                } else {
+                    Bits::F32
+                }
+            }
+            _ => Bits::I24,
+        });
+    }
+    Some(match src.bits_per_raw {
+        0..=16 => Bits::I16,
+        17..=24 => Bits::I24,
+        _ => Bits::I32,
+    })
+}
+
+fn quant_target(bits: Option<Bits>) -> Target {
+    match bits {
+        Some(Bits::I16) => Target::Int(16),
+        Some(Bits::I24) => Target::Int(24),
+        Some(Bits::I32) => Target::Int(32),
+        Some(Bits::F32) => Target::F32,
+        Some(Bits::F64) | None => Target::F64,
+    }
+}
+
+fn encoder_params(p: &Plan, src: &StreamInfo) -> EncoderParams {
+    let sample = match p.bits {
+        Some(Bits::I16) => SampleSpec::Int(16),
+        Some(Bits::I24) => SampleSpec::Int(24),
+        Some(Bits::I32) => SampleSpec::Int(32),
+        Some(Bits::F32) => SampleSpec::F32,
+        Some(Bits::F64) => SampleSpec::F64,
+        None => SampleSpec::EncoderChoice,
+    };
+    let mut ep = EncoderParams::new(p.format.muxer().unwrap_or(""), p.codec, p.rate, src.channels, sample);
+    ep.channel_mask = src.channel_mask;
+    ep.compression_level = p.spec.compression;
+    if p.format == Format::Flac && ep.compression_level.is_none() {
+        ep.compression_level = Some(8);
+    }
+    if p.format == Format::Flac && p.bits == Some(Bits::I32) {
+        // 32-bit FLAC is valid per FLAC 1.4 / RFC 9639; FFmpeg gates it behind "experimental".
+        ep.codec_opts.push(("strict".into(), "experimental".into()));
+    }
+    if matches!(p.format, Format::Wav) {
+        // RF64 auto-upgrade when the data chunk would pass 4 GB.
+        ep.format_opts.push(("rf64".into(), "auto".into()));
+    }
+    ep.bit_rate = p.spec.bitrate;
+    ep.vbr_quality = p.spec.vbr_quality;
+    if p.spec.abr && p.codec == "libmp3lame" {
+        ep.codec_opts.push(("abr".into(), "1".into()));
+    }
+    ep
+}
+
+/// Runs one job to completion (or cancellation). Never leaves a partial file at a target path.
+pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
+    let t0 = Instant::now();
+    if job.outputs.is_empty() {
+        return Err(EngineError::Usage("job has no outputs".into()));
+    }
+    let mut decoder = Decoder::open(&job.input, job.stream).map_err(|e| EngineError::Open(e.to_string()))?;
+    let src = decoder.info().clone();
+    let ch = src.channels as usize;
+    ctl.frames_total.store(src.total_frames.unwrap_or(0), Ordering::Relaxed);
+    let mut job_warnings = Vec::new();
+    if src.audio_stream_count > 1 && job.stream.is_none() {
+        job_warnings.push(format!("input has {} audio streams; using stream {} (pick with --stream)", src.audio_stream_count, src.stream_index));
+    }
+
+    // ---- plan every output (validation happens before any thread or file exists)
+    let mut reports: Vec<OutputReport> = Vec::new();
+    let mut plans: Vec<Plan> = Vec::new();
+    for (idx, spec) in job.outputs.iter().enumerate() {
+        let mut rep = OutputReport {
+            path: spec.path.clone(),
+            format: None,
+            codec: String::new(),
+            bits: None,
+            sample_rate: 0,
+            status: OutputStatus::Written,
+            frames_written: 0,
+            frames_verified: None,
+            bit_exact: None,
+            clipped_samples: 0,
+            warnings: Vec::new(),
+        };
+        let plan = (|| -> Result<Option<Plan>, String> {
+            let format = spec.format.or_else(|| Format::from_path(&spec.path)).ok_or_else(|| {
+                format!("cannot tell the output format from '{}'; pass --format", spec.path.display())
+            })?;
+            rep.format = Some(format);
+            let bits = spec.bits.or_else(|| default_bits(format, &src));
+            if !format.lossless() && spec.bits.is_some() {
+                return Err(format!("{} is lossy; --bits does not apply", format.name()));
+            }
+            let codec = format.codec(bits, spec.aac)?;
+            if codec == "aac_mf" || codec == "aac" || codec == "libmp3lame" || codec == "libopus" || codec == "libvorbis" || codec == "ac3" {
+                if !bounce_codec::has_encoder(codec) {
+                    return Err(format!("encoder {codec} is not available in this build"));
+                }
+            }
+            let want_rate = spec.sample_rate.unwrap_or(src.sample_rate);
+            let rate = format.pick_rate(codec, want_rate);
+            if rate != src.sample_rate {
+                return Err(format!("{} needs {} Hz but the source is {} Hz; sample-rate conversion is not wired in yet", format.name(), rate, src.sample_rate));
+            }
+            rep.codec = codec.to_string();
+            rep.bits = bits;
+            rep.sample_rate = rate;
+            let exists = spec.path.exists();
+            let in_place = same_file(&job.input, &spec.path);
+            if exists {
+                match job.overwrite {
+                    Overwrite::Skip => {
+                        rep.status = OutputStatus::Skipped("target exists".into());
+                        return Ok(None);
+                    }
+                    Overwrite::Fail => return Err("target exists (use --overwrite to replace it)".into()),
+                    Overwrite::Replace => {}
+                }
+            }
+            let mut warnings = Vec::new();
+            if in_place {
+                warnings.push("in-place conversion: the source is replaced only after the new file is verified".into());
+            }
+            if src.is_lossy && format.lossless() {
+                warnings.push(format!(
+                    "lossy -> lossless: source is {} ({}); the output cannot restore what the lossy encoder removed and will be larger",
+                    src.codec,
+                    if src.bit_rate > 0 { format!("{} kb/s", src.bit_rate / 1000) } else { "lossy".into() }
+                ));
+            }
+            if format == Format::Flac && bits == Some(Bits::I32) {
+                warnings.push("32-bit FLAC needs a FLAC 1.4+ decoder; many players stop at 24-bit".into());
+            }
+            if let (Some(b), false) = (bits, src.is_lossy) {
+                let src_prec = match src.sample_kind {
+                    bounce_codec::SampleKind::Int => src.bits_per_raw.max(1),
+                    bounce_codec::SampleKind::F32 => 24,
+                    bounce_codec::SampleKind::F64 => 53,
+                };
+                if b.precision() < src_prec {
+                    warnings.push(format!("word length reduced from {src_prec} to {} bits", b.precision()));
+                }
+            }
+            let atomic = AtomicOutput::new(&spec.path).map_err(|e| format!("prepare output: {e}"))?;
+            Ok(Some(Plan { idx, spec: spec.clone(), format, codec, bits, rate, atomic, warnings }))
+        })();
+        match plan {
+            Ok(Some(p)) => {
+                rep.warnings.extend(p.warnings.iter().cloned());
+                plans.push(p);
+            }
+            Ok(None) => {}
+            Err(e) => rep.status = OutputStatus::Failed(e),
+        }
+        reports.push(rep);
+    }
+
+    if plans.is_empty() {
+        return Ok(JobReport {
+            input: job.input.clone(),
+            source: Some(src),
+            frames_decoded: 0,
+            decode_passes: 0,
+            decode_errors: 0,
+            outputs: reports,
+            elapsed_s: t0.elapsed().as_secs_f64(),
+            warnings: job_warnings,
+        });
+    }
+
+    // ---- open encoders (on tmp paths) and start branch threads
+    let mut senders: Vec<(usize, SyncSender<Msg>)> = Vec::new();
+    let mut handles = Vec::new();
+    let mut opened: Vec<Plan> = Vec::new();
+    for plan in plans {
+        let opened_sink = if plan.format == Format::Ape {
+            let bits = plan.bits.and_then(|b| b.int_bits()).unwrap_or(16);
+            let level = plan.spec.compression.map(|l| l.clamp(1, 5) as u32).unwrap_or(4);
+            ApeEncoder::open(plan.atomic.tmp(), plan.rate, src.channels, bits, level).map(Sink::Ape)
+        } else {
+            let params = encoder_params(&plan, &src);
+            Encoder::open(plan.atomic.tmp(), &params).map(Sink::Av)
+        };
+        match opened_sink {
+            Ok(enc) => {
+                let (tx, rx) = sync_channel::<Msg>(CHANNEL_DEPTH);
+                let want_hash = plan.format.lossless() && job.verify == Verify::Exact;
+                let target = quant_target(plan.bits);
+                let channels = ch;
+                handles.push(std::thread::Builder::new().name(format!("bounce-out-{}", plan.idx)).spawn(move || {
+                    branch_main(rx, enc, target, channels, want_hash)
+                }).expect("spawn branch"));
+                senders.push((plan.idx, tx));
+                opened.push(plan);
+            }
+            Err(e) => {
+                reports[plan.idx].status = OutputStatus::Failed(format!("open encoder {}: {e}", plan.codec));
+            }
+        }
+    }
+
+    // ---- decode once, broadcast
+    let mut cancelled = false;
+    let mut decode_error: Option<String> = None;
+    let mut live: Vec<Option<SyncSender<Msg>>> = senders.iter().map(|(_, s)| Some(s.clone())).collect();
+    drop(senders);
+    loop {
+        if ctl.cancelled() {
+            cancelled = true;
+            break;
+        }
+        let mut buf = AudioBuf::new(ch, CHUNK_FRAMES);
+        match decoder.read(&mut buf, CHUNK_FRAMES) {
+            Ok(0) => break,
+            Ok(n) => {
+                ctl.frames_done.fetch_add(n as u64, Ordering::Relaxed);
+                let chunk = Arc::new(buf);
+                for slot in live.iter_mut() {
+                    if let Some(tx) = slot {
+                        if tx.send(Msg::Chunk(chunk.clone())).is_err() {
+                            *slot = None; // branch died; its own result carries the error
+                        }
+                    }
+                }
+                if live.iter().all(|s| s.is_none()) {
+                    break;
+                }
+            }
+            Err(e) => {
+                decode_error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    let ok_to_finish = !cancelled && decode_error.is_none();
+    for tx in live.iter().flatten() {
+        if ok_to_finish {
+            let _ = tx.send(Msg::End);
+        }
+    }
+    drop(live); // disconnect: branches without End abort
+    let frames_decoded = decoder.frames_out();
+    let decode_errors = decoder.decode_errors();
+    let results: Vec<BranchResult> = handles.into_iter().map(|h| h.join().unwrap_or_else(|_| BranchResult {
+        frames_written: 0,
+        hash: None,
+        clipped: 0,
+        error: Some("output thread panicked".into()),
+        cancelled: false,
+    })).collect();
+    drop(decoder); // close the source BEFORE any rename (in-place safety on Windows)
+
+    // ---- verify + commit
+    for (plan, res) in opened.into_iter().zip(results) {
+        let rep = &mut reports[plan.idx];
+        rep.frames_written = res.frames_written;
+        rep.clipped_samples = res.clipped;
+        if res.clipped > 0 {
+            rep.warnings.push(format!("{} samples clipped at the output word length", res.clipped));
+        }
+        if cancelled || res.cancelled {
+            rep.status = OutputStatus::Cancelled;
+            continue; // AtomicOutput drop removes the tmp file
+        }
+        if let Some(e) = decode_error.as_ref() {
+            rep.status = OutputStatus::Failed(format!("decode error: {e}"));
+            continue;
+        }
+        if let Some(e) = res.error {
+            rep.status = OutputStatus::Failed(e);
+            continue;
+        }
+        if plan.format == Format::W64 {
+            if let Some(b) = plan.bits {
+                let bytes_per_sample = match b {
+                    Bits::I16 => 2,
+                    Bits::I24 => 3,
+                    Bits::I32 | Bits::F32 => 4,
+                    Bits::F64 => 8,
+                };
+                if let Err(e) = crate::w64::fix_data_size(plan.atomic.tmp(), res.frames_written * (ch * bytes_per_sample) as u64) {
+                    rep.status = OutputStatus::Failed(format!("w64 header fix: {e}"));
+                    continue;
+                }
+            }
+        }
+        if job.verify != Verify::Off {
+            match verify_file(plan.atomic.tmp(), ch, res.hash.as_ref()) {
+                Ok((frames, hash)) => {
+                    rep.frames_verified = Some(frames);
+                    if let (Some(want), Some(got)) = (res.hash.as_ref(), hash.as_ref()) {
+                        rep.bit_exact = Some(want.0 == got.0);
+                    }
+                    let lossless = plan.format.lossless();
+                    if lossless && frames != res.frames_written {
+                        rep.status = OutputStatus::Failed(format!("verify: decoded {frames} frames, wrote {}", res.frames_written));
+                        continue;
+                    }
+                    if rep.bit_exact == Some(false) {
+                        rep.status = OutputStatus::Failed("verify: decoded samples differ from encoded samples".into());
+                        continue;
+                    }
+                    if !lossless && frames != res.frames_written {
+                        rep.warnings.push(format!("length: decoded {frames} frames vs {} written", res.frames_written));
+                    }
+                }
+                Err(e) => {
+                    rep.status = OutputStatus::Failed(format!("verify: {e}"));
+                    continue;
+                }
+            }
+        }
+        match plan.atomic.commit() {
+            Ok(_) => rep.status = OutputStatus::Written,
+            Err(e) => rep.status = OutputStatus::Failed(format!("commit: {e}")),
+        }
+    }
+
+    Ok(JobReport {
+        input: job.input.clone(),
+        source: Some(src),
+        frames_decoded,
+        decode_passes: 1,
+        decode_errors,
+        outputs: reports,
+        elapsed_s: t0.elapsed().as_secs_f64(),
+        warnings: job_warnings,
+    })
+}
+
+/// Where a branch's samples go: an FFmpeg encoder+muxer, or the Monkey's Audio SDK.
+enum Sink {
+    Av(Encoder),
+    Ape(ApeEncoder),
+}
+
+impl Sink {
+    fn write_buf(&mut self, b: &AudioBuf) -> bounce_codec::Result<()> {
+        match self {
+            Sink::Av(e) => e.write_buf(b),
+            Sink::Ape(e) => e.write_buf(b),
+        }
+    }
+    fn finish(self) -> bounce_codec::Result<()> {
+        match self {
+            Sink::Av(e) => e.finish(),
+            Sink::Ape(e) => e.finish(),
+        }
+    }
+}
+
+fn branch_main(rx: Receiver<Msg>, mut enc: Sink, target: Target, ch: usize, want_hash: bool) -> BranchResult {
+    let mut q = Quantizer::new(target);
+    let mut hash = want_hash.then(|| SampleHash::new(ch));
+    let mut work = AudioBuf::new(ch, CHUNK_FRAMES);
+    let mut written = 0u64;
+    loop {
+        match rx.recv() {
+            Ok(Msg::Chunk(c)) => {
+                work.ensure(ch, c.frames);
+                work.frames = c.frames;
+                for (dst, src) in work.planes.iter_mut().zip(&c.planes) {
+                    dst[..c.frames].copy_from_slice(&src[..c.frames]);
+                }
+                for p in work.planes.iter_mut() {
+                    q.process(&mut p[..c.frames]);
+                }
+                if let Some(h) = hash.as_mut() {
+                    h.update(&work.planes, work.frames);
+                }
+                if let Err(e) = enc.write_buf(&work) {
+                    return BranchResult { frames_written: written, hash: None, clipped: q.clipped, error: Some(format!("encode: {e}")), cancelled: false };
+                }
+                written += c.frames as u64;
+            }
+            Ok(Msg::End) => {
+                return match enc.finish() {
+                    Ok(()) => BranchResult { frames_written: written, hash, clipped: q.clipped, error: None, cancelled: false },
+                    Err(e) => BranchResult { frames_written: written, hash: None, clipped: q.clipped, error: Some(format!("finish: {e}")), cancelled: false },
+                };
+            }
+            Err(_) => {
+                // Disconnected without End: cancelled or decode failure. Drop the encoder unfinished.
+                return BranchResult { frames_written: written, hash: None, clipped: q.clipped, error: None, cancelled: true };
+            }
+        }
+    }
+}
+
+/// Re-decodes a finished file: frame count and (optionally) the per-channel sample hash.
+fn verify_file(path: &Path, ch: usize, want_hash: Option<&SampleHash>) -> Result<(u64, Option<SampleHash>), String> {
+    let mut d = Decoder::open(path, None).map_err(|e| e.to_string())?;
+    if d.info().channels as usize != ch {
+        return Err(format!("decoded {} channels, expected {ch}", d.info().channels));
+    }
+    let mut buf = AudioBuf::new(ch, CHUNK_FRAMES);
+    let mut h = want_hash.map(|_| SampleHash::new(ch));
+    let mut frames = 0u64;
+    loop {
+        let n = d.read(&mut buf, CHUNK_FRAMES).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if let Some(h) = h.as_mut() {
+            h.update(&buf.planes, n);
+        }
+        frames += n as u64;
+    }
+    Ok((frames, h))
+}

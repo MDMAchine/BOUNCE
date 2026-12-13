@@ -225,19 +225,79 @@ pub struct StreamInfo {
     pub format: String,
 }
 
-/// Streaming decoder for one audio stream of any container BOUNCE's FFmpeg build can read.
+/// Streaming decoder for one audio stream. Monkey's Audio files use the SDK's reference decoder;
+/// everything else uses BOUNCE's LGPL FFmpeg build.
 pub struct Decoder {
-    raw: *mut ffi::BavDecoder,
+    inner: Inner,
     info: StreamInfo,
-    ptrs: Vec<*mut f64>,
 }
 
-// The C decoder is used from one thread at a time; it owns no thread-affine state.
+enum Inner {
+    Av { raw: *mut ffi::BavDecoder, ptrs: Vec<*mut f64> },
+    Ape { h: *mut std::ffi::c_void, bytes: Vec<u8>, bits: u32, float: bool, signed8: bool, frames_out: u64 },
+}
+
+// The C decoders are used from one thread at a time; they own no thread-affine state.
 unsafe impl Send for Decoder {}
+
+fn is_ape_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"MAC "
+}
 
 impl Decoder {
     /// Opens `path`. `audio_ordinal` = Nth audio stream (0-based); None = FFmpeg's best stream.
     pub fn open(path: &Path, audio_ordinal: Option<usize>) -> Result<Self> {
+        if is_ape_file(path) {
+            return Self::open_ape(path);
+        }
+        Self::open_av(path, audio_ordinal)
+    }
+
+    fn open_ape(path: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        let wide: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str().encode_wide().chain(Some(0)).collect()
+        };
+        #[cfg(not(windows))]
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let mut err: c_int = 0;
+        let mut inf = [0 as c_int; 6];
+        let mut blocks: i64 = 0;
+        let h = unsafe { ape_ffi::bape_dec_open(wide.as_ptr(), &mut err, inf.as_mut_ptr(), &mut blocks) };
+        if h.is_null() {
+            return Err(CodecError { code: err, msg: format!("Monkey's Audio decoder could not open the file (error {err})") });
+        }
+        let flags = inf[3] as u32;
+        let float = flags & (1 << 12) != 0;
+        let info = StreamInfo {
+            sample_rate: inf[0] as u32,
+            channels: inf[1] as u16,
+            channel_mask: 0,
+            total_frames: (blocks >= 0).then_some(blocks as u64),
+            bits_per_raw: inf[2] as u32,
+            sample_kind: if float { SampleKind::F32 } else { SampleKind::Int },
+            is_lossless: true,
+            is_lossy: false,
+            stream_index: 0,
+            audio_stream_count: 1,
+            bit_rate: 0,
+            codec: format!("ape (Monkey's Audio SDK, file v{:.2})", inf[5] as f64 / 1000.0),
+            format: "ape".into(),
+        };
+        if flags & (1 << 9) != 0 || !matches!(info.bits_per_raw, 8 | 16 | 24 | 32) {
+            unsafe { ape_ffi::bape_dec_free(h) };
+            return Err(CodecError { code: -22, msg: format!("unsupported APE sample layout ({} bits, flags 0x{flags:x})", info.bits_per_raw) });
+        }
+        Ok(Self {
+            inner: Inner::Ape { h, bytes: Vec::new(), bits: info.bits_per_raw, float, signed8: flags & (1 << 11) != 0, frames_out: 0 },
+            info,
+        })
+    }
+
+    fn open_av(path: &Path, audio_ordinal: Option<usize>) -> Result<Self> {
         let cpath = path_cstring(path)?;
         let mut raw = std::ptr::null_mut();
         let mut err = [0 as c_char; 512];
@@ -267,7 +327,7 @@ impl Decoder {
             codec: cstr_field(&si.codec_name),
             format: cstr_field(&si.format_name),
         };
-        Ok(Self { raw, info, ptrs: Vec::new() })
+        Ok(Self { inner: Inner::Av { raw, ptrs: Vec::new() }, info })
     }
 
     pub fn info(&self) -> &StreamInfo {
@@ -278,28 +338,71 @@ impl Decoder {
     pub fn read(&mut self, buf: &mut AudioBuf, max: usize) -> Result<usize> {
         let ch = self.info.channels as usize;
         buf.ensure(ch, max);
-        self.ptrs.clear();
-        self.ptrs.extend(buf.planes.iter_mut().map(|p| p.as_mut_ptr()));
-        let rc = unsafe { ffi::bav_dec_read(self.raw, self.ptrs.as_mut_ptr(), max as c_int) };
-        if rc < 0 {
-            return Err(err_from(rc, &[]));
+        match &mut self.inner {
+            Inner::Av { raw, ptrs } => {
+                ptrs.clear();
+                ptrs.extend(buf.planes.iter_mut().map(|p| p.as_mut_ptr()));
+                let rc = unsafe { ffi::bav_dec_read(*raw, ptrs.as_mut_ptr(), max as c_int) };
+                if rc < 0 {
+                    return Err(err_from(rc, &[]));
+                }
+                buf.frames = rc as usize;
+            }
+            Inner::Ape { h, bytes, bits, float, signed8, frames_out } => {
+                let bps = (*bits / 8) as usize;
+                bytes.resize(max * ch * bps, 0);
+                let rc = unsafe { ape_ffi::bape_dec_read(*h, bytes.as_mut_ptr(), max as c_int) };
+                if rc < 0 {
+                    return Err(CodecError { code: rc, msg: format!("Monkey's Audio decode error {rc}") });
+                }
+                let n = rc as usize;
+                for i in 0..n {
+                    for c in 0..ch {
+                        let o = (i * ch + c) * bps;
+                        let s = &bytes[o..o + bps];
+                        buf.planes[c][i] = match (bps, *float) {
+                            (4, true) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64,
+                            (1, _) => {
+                                if *signed8 {
+                                    s[0] as i8 as f64 / 128.0
+                                } else {
+                                    (s[0] as f64 - 128.0) / 128.0
+                                }
+                            }
+                            (2, _) => i16::from_le_bytes([s[0], s[1]]) as f64 / 32768.0,
+                            (3, _) => (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f64 / 8_388_608.0,
+                            _ => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64 / 2_147_483_648.0,
+                        };
+                    }
+                }
+                *frames_out += n as u64;
+                buf.frames = n;
+            }
         }
-        buf.frames = rc as usize;
         Ok(buf.frames)
     }
 
     pub fn frames_out(&self) -> u64 {
-        unsafe { ffi::bav_dec_frames_out(self.raw) as u64 }
+        match &self.inner {
+            Inner::Av { raw, .. } => unsafe { ffi::bav_dec_frames_out(*raw) as u64 },
+            Inner::Ape { frames_out, .. } => *frames_out,
+        }
     }
 
     pub fn decode_errors(&self) -> u64 {
-        unsafe { ffi::bav_dec_decode_errors(self.raw) as u64 }
+        match &self.inner {
+            Inner::Av { raw, .. } => unsafe { ffi::bav_dec_decode_errors(*raw) as u64 },
+            Inner::Ape { .. } => 0,
+        }
     }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        unsafe { ffi::bav_dec_close(self.raw) };
+        match &self.inner {
+            Inner::Av { raw, .. } => unsafe { ffi::bav_dec_close(*raw) },
+            Inner::Ape { h, .. } => unsafe { ape_ffi::bape_dec_free(*h) },
+        }
     }
 }
 
@@ -552,6 +655,98 @@ pub fn lib_report() -> LibReport {
 
 pub fn version_string(v: u32) -> String {
     format!("{}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff)
+}
+
+mod ape_ffi {
+    use std::ffi::c_int;
+    extern "C" {
+        pub fn bape_open(path: *const u16, sr: c_int, ch: c_int, bits: c_int, level: c_int, err: *mut c_int) -> *mut std::ffi::c_void;
+        pub fn bape_add(h: *mut std::ffi::c_void, data: *const u8, n: i64) -> c_int;
+        pub fn bape_finish(h: *mut std::ffi::c_void) -> c_int;
+        pub fn bape_free(h: *mut std::ffi::c_void);
+        pub fn bape_dec_open(path: *const u16, err: *mut c_int, info: *mut c_int, total_blocks: *mut i64) -> *mut std::ffi::c_void;
+        pub fn bape_dec_read(h: *mut std::ffi::c_void, buf: *mut u8, blocks: c_int) -> c_int;
+        pub fn bape_dec_free(h: *mut std::ffi::c_void);
+    }
+}
+
+/// Monkey's Audio (.ape) encoder via the BSD-3 SDK. Integer PCM 16/24/32-bit.
+pub struct ApeEncoder {
+    raw: *mut std::ffi::c_void,
+    channels: usize,
+    bits: u32,
+    frames_in: u64,
+    bytes: Vec<u8>,
+}
+
+unsafe impl Send for ApeEncoder {}
+
+impl ApeEncoder {
+    /// `level`: 1 fast, 2 normal, 3 high, 4 extra high, 5 insane.
+    pub fn open(path: &Path, sample_rate: u32, channels: u16, bits: u32, level: u32) -> Result<Self> {
+        if !matches!(bits, 16 | 24 | 32) {
+            return Err(CodecError { code: -22, msg: format!("APE supports 16/24/32-bit integer, not {bits}") });
+        }
+        #[cfg(windows)]
+        let wide: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str().encode_wide().chain(Some(0)).collect()
+        };
+        #[cfg(not(windows))]
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let lvl = (level.clamp(1, 5) * 1000) as c_int;
+        let mut err: c_int = 0;
+        let raw = unsafe { ape_ffi::bape_open(wide.as_ptr(), sample_rate as c_int, channels as c_int, bits as c_int, lvl, &mut err) };
+        if raw.is_null() {
+            return Err(CodecError { code: err, msg: format!("Monkey's Audio encoder start failed (error {err})") });
+        }
+        Ok(Self { raw, channels: channels as usize, bits, frames_in: 0, bytes: Vec::new() })
+    }
+
+    /// Planar samples already on the integer grid (k / 2^(bits-1)) -> interleaved LE PCM.
+    pub fn write(&mut self, planes: &[&[f64]], frames: usize) -> Result<()> {
+        assert_eq!(planes.len(), self.channels);
+        let bps = (self.bits / 8) as usize;
+        let scale = (1u64 << (self.bits - 1)) as f64;
+        let (lo, hi) = (-scale, scale - 1.0);
+        self.bytes.clear();
+        self.bytes.reserve(frames * self.channels * bps);
+        for i in 0..frames {
+            for p in planes {
+                let v = (p[i] * scale).round().clamp(lo, hi) as i64;
+                self.bytes.extend_from_slice(&v.to_le_bytes()[..bps]);
+            }
+        }
+        let rc = unsafe { ape_ffi::bape_add(self.raw, self.bytes.as_ptr(), self.bytes.len() as i64) };
+        if rc != 0 {
+            return Err(CodecError { code: rc, msg: format!("Monkey's Audio AddData failed (error {rc})") });
+        }
+        self.frames_in += frames as u64;
+        Ok(())
+    }
+
+    pub fn write_buf(&mut self, buf: &AudioBuf) -> Result<()> {
+        let planes: Vec<&[f64]> = buf.planes.iter().map(|p| &p[..buf.frames]).collect();
+        self.write(&planes, buf.frames)
+    }
+
+    pub fn frames_in(&self) -> u64 {
+        self.frames_in
+    }
+
+    pub fn finish(self) -> Result<()> {
+        let rc = unsafe { ape_ffi::bape_finish(self.raw) };
+        if rc != 0 {
+            return Err(CodecError { code: rc, msg: format!("Monkey's Audio Finish failed (error {rc})") });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ApeEncoder {
+    fn drop(&mut self) {
+        unsafe { ape_ffi::bape_free(self.raw) };
+    }
 }
 
 /// True when this build may use FFmpeg's native LGPL `aac` encoder (feature `ffmpeg-aac`).

@@ -26,6 +26,16 @@ fn main() {
         .flag_if_supported("/W3")
         .compile("bounce_av");
 
+    // Monkey's Audio SDK (BSD-3-Clause): static, through a small C++ shim.
+    println!("cargo:rerun-if-changed=shim/bounce_ape.cpp");
+    let mut ape = cc::Build::new();
+    ape.cpp(true).file("shim/bounce_ape.cpp").include(deps.join("include").join("mac")).warnings(false);
+    if cfg!(windows) {
+        ape.define("PLATFORM_WINDOWS", None).define("UNICODE", None).define("_UNICODE", None).flag_if_supported("/EHsc");
+    }
+    ape.compile("bounce_ape");
+    println!("cargo:rustc-link-lib=static=MAC");
+
     println!("cargo:rustc-link-search=native={}", deps.join("bin").display());
     println!("cargo:rustc-link-search=native={}", deps.join("lib").display());
     for lib in ["avformat", "avcodec", "avutil"] {
@@ -60,15 +70,21 @@ fn licence_gate(bin: &Path) {
     println!("cargo:warning=licence gate: {} (native aac: {has_aac})", report.avcodec_license);
 }
 
-/// target/<profile>/build/<pkg>-<hash>/out -> target/<profile>
+/// The directory final binaries land in (target/<profile>). Found by walking up from OUT_DIR to the
+/// ancestor named after PROFILE, so it works with both the classic and the newer cargo build-dir layouts.
 fn profile_dir() -> PathBuf {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    out.ancestors().nth(3).unwrap().to_path_buf()
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+    out.ancestors()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(profile.as_str()))
+        .unwrap_or_else(|| out.ancestors().nth(3).unwrap())
+        .to_path_buf()
 }
 
 fn copy_runtime_dlls(bin: &Path) {
     let prof = profile_dir();
-    let targets = [prof.clone(), prof.join("deps"), prof.join("examples")];
+    // Next to bounce-cli.exe etc. (test executables get the DLL dir on PATH from cargo itself).
+    let targets = [prof.clone(), prof.join("examples")];
     let Ok(rd) = fs::read_dir(bin) else { return };
     for entry in rd.flatten() {
         let p = entry.path();
