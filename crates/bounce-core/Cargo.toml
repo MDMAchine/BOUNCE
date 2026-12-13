@@ -9,6 +9,7 @@ authors.workspace = true
 [dependencies]
 bounce-codec.workspace = true
 bounce-dsp.workspace = true
+bounce-analyze.workspace = true
 
 [dev-dependencies]
 bounce-testkit.workspace = true

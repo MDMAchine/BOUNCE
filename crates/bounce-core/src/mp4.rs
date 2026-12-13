@@ -165,6 +165,73 @@ fn freeform(name: &str, value: &str) -> Vec<u8> {
     mk_box(b"----", &inner)
 }
 
+/// Adds iTunes freeform tags (`----:com.apple.iTunes:<name>`) to an FFmpeg-written M4A (ALAC or AAC).
+pub fn add_freeforms(path: &Path, tags: &[(String, String)]) -> io::Result<()> {
+    edit_moov(path, |buf, moov_b| {
+        let mut atoms = Vec::new();
+        for (k, v) in tags {
+            atoms.extend(freeform(k, v));
+        }
+        insert_into_ilst(buf, moov_b, atoms)
+    })
+}
+
+/// Loads the trailing moov box, lets `f` edit it in memory, writes it back (file grows/shrinks at the end).
+fn edit_moov(path: &Path, f: impl FnOnce(&mut Vec<u8>, BoxRef) -> io::Result<()>) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    let mut at = 0u64;
+    let mut moov: Option<(u64, u64)> = None;
+    let mut last_end = 0u64;
+    while at + 8 <= len {
+        file.seek(SeekFrom::Start(at))?;
+        let mut h = [0u8; 16];
+        file.read_exact(&mut h[..8])?;
+        let mut size = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
+        if size == 1 {
+            file.read_exact(&mut h[8..16])?;
+            size = u64::from_be_bytes(h[8..16].try_into().unwrap());
+        } else if size == 0 {
+            size = len - at;
+        }
+        if size < 8 {
+            return Err(bad("bad top-level box"));
+        }
+        if &h[4..8] == b"moov" {
+            moov = Some((at, size));
+        }
+        at += size;
+        last_end = at;
+    }
+    let (moov_at, moov_size) = moov.ok_or_else(|| bad("no moov box"))?;
+    if moov_at + moov_size != last_end || last_end != len {
+        return Err(bad("moov is not the last box; refusing to grow it"));
+    }
+    let mut buf = vec![0u8; moov_size as usize];
+    file.seek(SeekFrom::Start(moov_at))?;
+    file.read_exact(&mut buf)?;
+    let (moov_b, _) = read_box(&buf, 0)?;
+    f(&mut buf, moov_b)?;
+    file.seek(SeekFrom::Start(moov_at))?;
+    file.write_all(&buf)?;
+    file.set_len(moov_at + buf.len() as u64)?;
+    file.flush()
+}
+
+/// Appends `atoms` to moov/udta/meta/ilst, fixing every ancestor size.
+fn insert_into_ilst(buf: &mut Vec<u8>, moov_b: BoxRef, atoms: Vec<u8>) -> io::Result<()> {
+    let udta = child(buf, moov_b, b"udta", 0)?.ok_or_else(|| bad("no udta (expected FFmpeg's encoder tag)"))?;
+    let meta = child(buf, udta, b"meta", 0)?.ok_or_else(|| bad("udta without meta"))?;
+    let ilst = child(buf, meta, b"ilst", 4)?.ok_or_else(|| bad("meta without ilst"))?;
+    let n = atoms.len();
+    for b in [moov_b, udta, meta, ilst] {
+        set_size(buf, b, b.size + n)?;
+    }
+    let at = ilst.start + ilst.size;
+    buf.splice(at..at, atoms);
+    Ok(())
+}
+
 /// Applies the gapless fix-up. `samples` = source frames, `frame_size` = codec frame length (1024 for
 /// AAC-LC). The priming is taken from the edit list the muxer wrote (what decoders actually skip).
 /// Returns (priming, padding).

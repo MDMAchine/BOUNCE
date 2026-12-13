@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use bounce_core::{AacEncoder, Bits, DitherMode, Format, Job, OutputSpec, Overwrite, Phase, Verify};
+use bounce_core::{AacEncoder, Bits, DitherMode, Format, Job, Loudness, LoudnessMode, OutputSpec, Overwrite, Phase, Verify};
 
 pub struct Convert {
     pub job: Job,
@@ -61,6 +61,17 @@ pub fn parse_convert(rest: &[String]) -> Result<Convert, String> {
             }
             "--json" => json = true,
             "--copy" => job.copy = true,
+            "--lufs" => {
+                let v: f64 = value(&mut it, a)?.parse().map_err(|_| "--lufs needs a number, e.g. -14")?;
+                job.loudness.get_or_insert_with(Loudness::scan_only).target_lufs = Some(v);
+            }
+            "--tp" | "--ceiling" => {
+                let v: f64 = value(&mut it, a)?.parse().map_err(|_| "--tp needs dBTP, e.g. -1")?;
+                job.loudness.get_or_insert_with(Loudness::scan_only).ceiling_dbtp = v;
+            }
+            "--limit" => job.loudness.get_or_insert_with(Loudness::scan_only).mode = LoudnessMode::Limit,
+            "--replaygain" => job.loudness.get_or_insert_with(Loudness::scan_only).write_replaygain = true,
+            "--no-replaygain" => job.loudness.get_or_insert_with(Loudness::scan_only).write_replaygain = false,
             "--format" | "--bits" | "--rate" | "--level" | "--bitrate" | "--vbr" | "--aac" | "--abr" | "--dither" | "--phase" => {
                 let o = cur.as_mut().ok_or_else(|| format!("{a} must follow an -o <output>"))?;
                 match a.as_str() {
@@ -113,4 +124,74 @@ pub fn parse_convert(rest: &[String]) -> Result<Convert, String> {
         return Err("convert needs at least one -o <output>".into());
     }
     Ok(Convert { job, json })
+}
+
+/// `album <in...> --out-dir D --format F [output opts] [--lufs X --tp Y --limit]`
+pub struct Album {
+    pub jobs: Vec<Job>,
+    pub loudness: Loudness,
+    pub json: bool,
+}
+
+pub fn parse_album(rest: &[String]) -> Result<Album, String> {
+    // Reuse the convert parser for the option grammar: collect inputs, then build one template output.
+    let mut inputs = Vec::new();
+    let mut opts: Vec<String> = Vec::new();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == "--out-dir" {
+            out_dir = Some(PathBuf::from(value(&mut it, a)?));
+        } else if a.starts_with('-') {
+            opts.push(a.clone());
+            if !matches!(a.as_str(), "--overwrite" | "--skip-existing" | "--fail-existing" | "--json" | "--abr" | "--limit" | "--replaygain" | "--no-replaygain") {
+                opts.push(value(&mut it, a)?.clone());
+            }
+        } else {
+            inputs.push(PathBuf::from(a));
+        }
+    }
+    let out_dir = out_dir.ok_or("album needs --out-dir")?;
+    if inputs.len() < 2 {
+        return Err("album needs at least two input files".into());
+    }
+    // job-level options must come before -o; output-level options after it
+    let (job_opts, out_opts): (Vec<_>, Vec<_>) = {
+        let job_flags = ["--overwrite", "--skip-existing", "--fail-existing", "--json", "--verify", "--lufs", "--tp", "--ceiling", "--limit", "--replaygain", "--no-replaygain"];
+        let mut j = Vec::new();
+        let mut o = Vec::new();
+        let mut k = 0;
+        while k < opts.len() {
+            let flag = &opts[k];
+            let takes = !matches!(flag.as_str(), "--overwrite" | "--skip-existing" | "--fail-existing" | "--json" | "--abr" | "--limit" | "--replaygain" | "--no-replaygain");
+            let dst = if job_flags.contains(&flag.as_str()) { &mut j } else { &mut o };
+            dst.push(flag.clone());
+            if takes {
+                dst.push(opts[k + 1].clone());
+                k += 1;
+            }
+            k += 1;
+        }
+        (j, o)
+    };
+    let fmt = out_opts.iter().position(|o| o == "--format").and_then(|i| out_opts.get(i + 1)).ok_or("album needs --format")?;
+    let format = Format::parse(fmt).ok_or_else(|| format!("unknown format '{fmt}'"))?;
+    let mut jobs = Vec::new();
+    let mut json = false;
+    let mut loudness = None;
+    for input in &inputs {
+        let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+        let out = out_dir.join(format!("{stem}.{}", format.ext()));
+        let mut argv: Vec<String> = vec![input.to_string_lossy().into()];
+        argv.extend(job_opts.iter().cloned());
+        argv.push("-o".into());
+        argv.push(out.to_string_lossy().into());
+        argv.extend(out_opts.iter().cloned());
+        let c = parse_convert(&argv)?;
+        json = c.json;
+        loudness = c.job.loudness.clone();
+        jobs.push(Job { loudness: None, ..c.job });
+    }
+    let loudness = loudness.unwrap_or_else(|| Loudness::target(-14.0, -1.0));
+    Ok(Album { jobs, loudness, json })
 }

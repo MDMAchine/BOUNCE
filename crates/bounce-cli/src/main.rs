@@ -29,6 +29,13 @@ JOB OPTIONS (before the first -o):
   --fail-existing       treat an existing output as an error
   --verify exact|length|off   post-write verification (default exact)
   --json                machine-readable report on stdout
+  --lufs X              2-pass BS.1770-4 normalisation to X LUFS (e.g. -14 Spotify, -16 Apple, -23 EBU)
+  --tp Y                true-peak ceiling in dBTP (default -1.0)
+  --limit               hit the target with the true-peak limiter instead of capping the gain
+  --replaygain / --no-replaygain   write ReplayGain 2.0 (or Opus R128) tags (default on with --lufs)
+
+ALBUM MODE (one static gain for all tracks, relative loudness preserved):
+  bounce-cli album <in1> <in2> ... --out-dir DIR --format F [--lufs X --tp Y --limit] [output options]
 
 OUTPUT OPTIONS (apply to the preceding -o):
   --format F            wav w64 aiff flac alac wavpack ape mp3 aac opus vorbis ac3 (default: from extension)
@@ -56,6 +63,7 @@ fn main() -> ExitCode {
     let rest = &argv[1..];
     let result = match cmd.as_str() {
         "convert" => cmd_convert(rest),
+        "album" => cmd_album(rest),
         "info" => cmd_info(rest),
         "streams" => cmd_streams(rest),
         "libs" => cmd_libs(),
@@ -74,6 +82,22 @@ fn main() -> ExitCode {
     }
 }
 
+fn cmd_album(rest: &[String]) -> Result<u8, String> {
+    let a = args::parse_album(rest)?;
+    let ctl = JobControl::default();
+    let reports = bounce_core::run_album(&a.jobs, &a.loudness, &ctl).map_err(|e| e.to_string())?;
+    let mut ok = true;
+    for r in &reports {
+        ok &= r.ok();
+        if a.json {
+            println!("{}", json::report(r));
+        } else {
+            print_report(r);
+        }
+    }
+    Ok(if ok { 0 } else { 1 })
+}
+
 fn cmd_convert(rest: &[String]) -> Result<u8, String> {
     let parsed = args::parse_convert(rest)?;
     let job: Job = parsed.job;
@@ -82,6 +106,13 @@ fn cmd_convert(rest: &[String]) -> Result<u8, String> {
     if parsed.json {
         println!("{}", json::report(&report));
     } else {
+        print_report(&report);
+    }
+    Ok(if report.ok() { 0 } else { 1 })
+}
+
+fn print_report(report: &bounce_core::JobReport) {
+    {
         if let Some(s) = &report.source {
             println!(
                 "source: {} [{} / {}] {} Hz, {} ch, {}",
@@ -91,6 +122,18 @@ fn cmd_convert(rest: &[String]) -> Result<u8, String> {
                 s.sample_rate,
                 s.channels,
                 if s.is_lossy { "lossy".to_string() } else { format!("{}-bit", s.bits_per_raw) }
+            );
+        }
+        if let Some(g) = &report.loudness {
+            println!(
+                "loudness: source {:.2} LUFS / {:.2} dBTP -> gain {:+.2} dB -> {:.2} LUFS / {:.2} dBTP{}{}",
+                g.source_lufs,
+                g.source_tp_dbtp,
+                g.gain_db,
+                g.out_lufs,
+                g.out_tp_dbtp,
+                if g.limit { " (limited)" } else { "" },
+                g.album.map(|(a, _)| format!(", album {a:.2} LUFS")).unwrap_or_default()
             );
         }
         for w in &report.warnings {
@@ -135,7 +178,6 @@ fn cmd_convert(rest: &[String]) -> Result<u8, String> {
             report.realtime_factor()
         );
     }
-    Ok(if report.ok() { 0 } else { 1 })
 }
 
 fn one_path(rest: &[String]) -> Result<PathBuf, String> {

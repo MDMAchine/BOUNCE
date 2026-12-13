@@ -24,8 +24,12 @@ use bounce_dsp::dither::{DitherMode, Ditherer};
 use bounce_dsp::quant::{Quantizer, Target};
 use bounce_dsp::resample::{Phase, Resampler};
 
+use bounce_analyze::loudness::Meter;
+use bounce_dsp::limiter::TruePeakLimiter;
+
 use crate::atomic::{same_file, AtomicOutput};
 use crate::format::{AacEncoder, Bits, Format};
+use crate::loudness::{analyze, plan_gain, replaygain_tags, AlbumContext, GainPlan, Loudness};
 
 pub const CHUNK_FRAMES: usize = 16384;
 pub const CHANNEL_DEPTH: usize = 8;
@@ -84,6 +88,33 @@ pub struct Job {
     pub verify: Verify,
     /// Stream copy: move the picked audio stream's packets into each output container, no re-encode.
     pub copy: bool,
+    /// 2-pass BS.1770-4 loudness normalisation / ReplayGain tagging.
+    pub loudness: Option<crate::loudness::Loudness>,
+    /// Set by `run_album`: album + track measurements, so the render skips its own analysis pass.
+    pub album_context: Option<AlbumContext>,
+}
+
+/// Album mode: pass 1 measures every track; album loudness gates over the union of all tracks'
+/// blocks; ONE static gain (or gain + limiter) is applied to every track, preserving the relative
+/// loudness between tracks. ReplayGain album tags are identical on every track.
+pub fn run_album(jobs: &[Job], l: &Loudness, ctl: &JobControl) -> Result<Vec<JobReport>, EngineError> {
+    let mut meters = Vec::new();
+    let mut tracks = Vec::new();
+    for j in jobs {
+        let (a, m) = analyze(&j.input, j.stream, ctl).map_err(EngineError::Open)?;
+        tracks.push((a.integrated, a.true_peak_dbtp));
+        meters.push(m);
+    }
+    let refs: Vec<&Meter> = meters.iter().collect();
+    let album_lufs = Meter::integrated_multi(&refs);
+    let album_tp = tracks.iter().map(|t| t.1).fold(f64::NEG_INFINITY, f64::max);
+    jobs.iter()
+        .zip(&tracks)
+        .map(|(j, t)| {
+            let ctx = AlbumContext { album_lufs, album_tp_dbtp: album_tp, track_lufs: t.0, track_tp_dbtp: t.1 };
+            run(&Job { loudness: Some(l.clone()), album_context: Some(ctx), ..j.clone() }, ctl)
+        })
+        .collect()
 }
 
 /// Cancellation + progress shared with the caller (UI, CLI, tests).
@@ -137,6 +168,8 @@ pub struct JobReport {
     pub outputs: Vec<OutputReport>,
     pub elapsed_s: f64,
     pub warnings: Vec<String>,
+    /// Loudness pass result and the gain decision (when normalisation / ReplayGain was requested).
+    pub loudness: Option<GainPlan>,
 }
 
 impl JobReport {
@@ -199,6 +232,8 @@ struct Plan {
     rate: u32,
     atomic: AtomicOutput,
     warnings: Vec<String>,
+    /// ReplayGain / R128 tags (muxer metadata, or MP4 freeform atoms for M4A)
+    tags: Vec<(String, String)>,
 }
 
 enum Msg {
@@ -285,6 +320,9 @@ fn encoder_params(p: &Plan, src: &StreamInfo) -> EncoderParams {
     };
     let mut ep = EncoderParams::new(p.format.muxer().unwrap_or(""), p.codec, p.rate, src.channels, sample);
     ep.channel_mask = src.channel_mask;
+    if p.format.muxer() != Some("ipod") {
+        ep.metadata = p.tags.clone(); // M4A gets them as freeform atoms after muxing
+    }
     ep.compression_level = p.spec.compression;
     if p.format == Format::Flac && ep.compression_level.is_none() {
         ep.compression_level = Some(8);
@@ -447,6 +485,7 @@ fn run_copy(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
         outputs: reports,
         elapsed_s: t0.elapsed().as_secs_f64(),
         warnings: vec!["stream copy: no re-encode; decoding was used only to verify".into()],
+        loudness: None,
     })
 }
 
@@ -459,11 +498,45 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
     if job.copy {
         return run_copy(job, ctl);
     }
+    // ---- pass 1 (only when loudness work was requested): BS.1770-4 analysis of the whole source
+    let mut decode_passes = 1u32;
+    let gain_plan: Option<GainPlan> = match &job.loudness {
+        None => None,
+        Some(l) => {
+            let (track, album) = match job.album_context {
+                Some(a) => ((a.track_lufs, a.track_tp_dbtp), Some((a.album_lufs, a.album_tp_dbtp))),
+                None => {
+                    let (a, _) = analyze(&job.input, job.stream, ctl).map_err(EngineError::Open)?;
+                    ((a.integrated, a.true_peak_dbtp), None)
+                }
+            };
+            decode_passes += 1;
+            let mut g = plan_gain(l, track, album);
+            // Limit mode, track: limiting lowers integrated loudness slightly; close the loop so the
+            // render hits the target (each iteration is one extra decode pass, max 3).
+            if g.limit && album.is_none() {
+                if let Some(target) = l.target_lufs {
+                    for _ in 0..3 {
+                        let (lu, tp) = crate::loudness::measure_limited(&job.input, job.stream, g.gain_db, l.ceiling_dbtp, ctl).map_err(EngineError::Open)?;
+                        decode_passes += 1;
+                        g.out_lufs = lu;
+                        g.out_tp_dbtp = tp;
+                        let err = target - lu;
+                        if err.abs() < 0.05 {
+                            break;
+                        }
+                        g.gain_db += err;
+                    }
+                }
+            }
+            Some(g)
+        }
+    };
     let mut decoder = open_input(&job.input, job.stream).map_err(|e| EngineError::Open(e.to_string()))?;
     let src = decoder.info().clone();
     let ch = src.channels as usize;
     ctl.frames_total.store(src.total_frames.unwrap_or(0), Ordering::Relaxed);
-    let mut job_warnings = Vec::new();
+    let mut job_warnings: Vec<String> = gain_plan.as_ref().map(|g| g.warnings.clone()).unwrap_or_default();
     if src.audio_stream_count > 1 && job.stream.is_none() {
         job_warnings.push(format!("input has {} audio streams; using stream {} (pick with --stream)", src.audio_stream_count, src.stream_index));
     }
@@ -546,11 +619,23 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
                     warnings.push(format!("word length reduced from {src_prec} to {} bits", b.precision()));
                 }
             }
+            let mut tags = Vec::new();
+            if let (Some(g), Some(l)) = (gain_plan.as_ref(), job.loudness.as_ref()) {
+                if l.write_replaygain {
+                    tags = replaygain_tags(format, g);
+                    if tags.is_empty() && g.out_lufs.is_finite() {
+                        warnings.push(format!("{} cannot carry ReplayGain tags (values are in the report)", format.name()));
+                    }
+                }
+            }
             let atomic = AtomicOutput::new(&spec.path).map_err(|e| format!("prepare output: {e}"))?;
-            Ok(Some(Plan { idx, spec: spec.clone(), format, codec, bits, rate, atomic, warnings }))
+            Ok(Some(Plan { idx, spec: spec.clone(), format, codec, bits, rate, atomic, warnings, tags }))
         })();
         match plan {
             Ok(Some(p)) => {
+                if let Some(g) = gain_plan.as_ref() {
+                    rep.warnings.extend(g.warnings.iter().cloned());
+                }
                 rep.warnings.extend(p.warnings.iter().cloned());
                 plans.push(p);
             }
@@ -570,6 +655,7 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
             outputs: reports,
             elapsed_s: t0.elapsed().as_secs_f64(),
             warnings: job_warnings,
+            loudness: gain_plan,
         });
     }
 
@@ -586,7 +672,7 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
             let params = encoder_params(&plan, &src);
             Encoder::open(plan.atomic.tmp(), &params).map(Sink::Av)
         };
-        let dsp = match build_dsp(&plan, &src, ch) {
+        let dsp = match build_dsp(&plan, &src, ch, gain_plan.as_ref(), job.loudness.as_ref()) {
             Ok((d, notes)) => {
                 reports[plan.idx].processing = notes;
                 d
@@ -691,6 +777,12 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
                 }
             }
         }
+        if plan.format.muxer() == Some("ipod") && !plan.tags.is_empty() {
+            if let Err(e) = crate::mp4::add_freeforms(plan.atomic.tmp(), &plan.tags) {
+                rep.status = OutputStatus::Failed(format!("m4a tags: {e}"));
+                continue;
+            }
+        }
         if plan.format == Format::W64 {
             if let Some(b) = plan.bits {
                 let bytes_per_sample = match b {
@@ -741,11 +833,12 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
         input: job.input.clone(),
         source: Some(src),
         frames_decoded,
-        decode_passes: 1,
+        decode_passes,
         decode_errors,
         outputs: reports,
         elapsed_s: t0.elapsed().as_secs_f64(),
         warnings: job_warnings,
+        loudness: gain_plan,
     })
 }
 
@@ -772,16 +865,18 @@ impl WordLen {
     }
 }
 
-/// Per-output DSP chain: [SRC] -> word length. (Gain / limiter stages join in Slice 1d.)
+/// Per-output DSP chain: [SRC] -> [static gain] -> [true-peak limiter] -> word length.
 struct BranchDsp {
     rs: Option<Resampler>,
+    gain: f64,
+    lim: Option<TruePeakLimiter>,
     wl: WordLen,
 }
 
 /// Decides the DSP chain for one output and describes it for the report.
 /// Auto-bypass: integer output that does not reduce precision of unprocessed integer input is plain
 /// (identity) rounding, so it stays bit-exact; dither is applied only when precision really drops.
-fn build_dsp(plan: &Plan, src: &StreamInfo, ch: usize) -> Result<(BranchDsp, Vec<String>), String> {
+fn build_dsp(plan: &Plan, src: &StreamInfo, ch: usize, g: Option<&GainPlan>, l: Option<&Loudness>) -> Result<(BranchDsp, Vec<String>), String> {
     let mut notes = Vec::new();
     let rs = if plan.rate != src.sample_rate {
         notes.push(format!("soxr {} -> {} Hz, {:?} phase, 32-bit precision", src.sample_rate, plan.rate, plan.spec.phase));
@@ -789,7 +884,19 @@ fn build_dsp(plan: &Plan, src: &StreamInfo, ch: usize) -> Result<(BranchDsp, Vec
     } else {
         None
     };
-    let processed = rs.is_some();
+    let gain_db = g.map_or(0.0, |g| g.gain_db);
+    let gain = if gain_db == 0.0 { 1.0 } else { 10f64.powf(gain_db / 20.0) };
+    if gain != 1.0 {
+        notes.push(format!("static gain {gain_db:+.2} dB (BS.1770-4 {})", if g.and_then(|g| g.album).is_some() { "album" } else { "track" }));
+    }
+    let lim = match (g, l) {
+        (Some(g), Some(l)) if g.limit => {
+            notes.push(format!("true-peak limiter at {:.1} dBTP (8x oversampled look-ahead)", l.ceiling_dbtp));
+            Some(TruePeakLimiter::new(plan.rate, ch, l.ceiling_dbtp))
+        }
+        _ => None,
+    };
+    let processed = rs.is_some() || gain != 1.0 || lim.is_some();
     let wl = match plan.bits.and_then(|b| b.int_bits()) {
         Some(bits) => {
             let on_grid = !processed
@@ -815,7 +922,7 @@ fn build_dsp(plan: &Plan, src: &StreamInfo, ch: usize) -> Result<(BranchDsp, Vec
         }
         None => WordLen::Plain(Quantizer::new(quant_target(plan.bits))),
     };
-    Ok((BranchDsp { rs, wl }, notes))
+    Ok((BranchDsp { rs, gain, lim, wl }, notes))
 }
 
 /// Where a branch's samples go: an FFmpeg encoder+muxer, or the Monkey's Audio SDK.
@@ -854,10 +961,31 @@ fn emit(wl: &mut WordLen, hash: &mut Option<SampleHash>, enc: &mut Sink, planes:
     enc.write(&refs, n).map_err(|e| format!("encode: {e}"))
 }
 
+/// Gain -> limiter -> word length -> encode. Returns frames handed to the encoder.
+fn post(dsp: &mut BranchDsp, hash: &mut Option<SampleHash>, enc: &mut Sink, planes: &mut [Vec<f64>], n: usize, limout: &mut Vec<Vec<f64>>) -> Result<usize, String> {
+    if dsp.gain != 1.0 {
+        for p in planes.iter_mut() {
+            p[..n].iter_mut().for_each(|v| *v *= dsp.gain);
+        }
+    }
+    match dsp.lim.as_mut() {
+        Some(lim) => {
+            let m = lim.process(planes, n, limout);
+            emit(&mut dsp.wl, hash, enc, limout, m)?;
+            Ok(m)
+        }
+        None => {
+            emit(&mut dsp.wl, hash, enc, planes, n)?;
+            Ok(n)
+        }
+    }
+}
+
 fn branch_main(rx: Receiver<Msg>, mut enc: Sink, mut dsp: BranchDsp, ch: usize, want_hash: bool) -> BranchResult {
     let mut hash = want_hash.then(|| SampleHash::new(ch));
     let mut work: Vec<Vec<f64>> = vec![vec![0.0; CHUNK_FRAMES]; ch];
     let mut rsout: Vec<Vec<f64>> = Vec::new();
+    let mut limout: Vec<Vec<f64>> = Vec::new();
     let mut written = 0u64;
     let frame_size = match &enc {
         Sink::Av(e) => e.info().frame_size,
@@ -874,10 +1002,10 @@ fn branch_main(rx: Receiver<Msg>, mut enc: Sink, mut dsp: BranchDsp, ch: usize, 
         match rx.recv() {
             Ok(Msg::Chunk(c)) => {
                 let n = c.frames;
-                let r = if let Some(rs) = dsp.rs.as_mut() {
+                let r = if dsp.rs.is_some() {
                     let ins: Vec<&[f64]> = c.planes.iter().map(|p| &p[..n]).collect();
-                    match rs.process(&ins, n, &mut rsout) {
-                        Ok(m) => emit(&mut dsp.wl, &mut hash, &mut enc, &mut rsout, m).map(|_| m),
+                    match dsp.rs.as_mut().unwrap().process(&ins, n, &mut rsout) {
+                        Ok(m) => post(&mut dsp, &mut hash, &mut enc, &mut rsout, m, &mut limout),
                         Err(e) => Err(format!("resample: {e}")),
                     }
                 } else {
@@ -887,7 +1015,7 @@ fn branch_main(rx: Receiver<Msg>, mut enc: Sink, mut dsp: BranchDsp, ch: usize, 
                         }
                         dst[..n].copy_from_slice(&src[..n]);
                     }
-                    emit(&mut dsp.wl, &mut hash, &mut enc, &mut work, n).map(|_| n)
+                    post(&mut dsp, &mut hash, &mut enc, &mut work, n, &mut limout)
                 };
                 match r {
                     Ok(m) => written += m as u64,
@@ -895,13 +1023,20 @@ fn branch_main(rx: Receiver<Msg>, mut enc: Sink, mut dsp: BranchDsp, ch: usize, 
                 }
             }
             Ok(Msg::End) => {
-                if let Some(rs) = dsp.rs.as_mut() {
-                    match rs.flush(&mut rsout) {
-                        Ok(m) => match emit(&mut dsp.wl, &mut hash, &mut enc, &mut rsout, m) {
-                            Ok(()) => written += m as u64,
+                if dsp.rs.is_some() {
+                    match dsp.rs.as_mut().unwrap().flush(&mut rsout) {
+                        Ok(m) => match post(&mut dsp, &mut hash, &mut enc, &mut rsout, m, &mut limout) {
+                            Ok(k) => written += k as u64,
                             Err(e) => return fail(written, &dsp, e),
                         },
                         Err(e) => return fail(written, &dsp, format!("resample flush: {e}")),
+                    }
+                }
+                if dsp.lim.is_some() {
+                    let m = dsp.lim.as_mut().unwrap().flush(&mut limout);
+                    match emit(&mut dsp.wl, &mut hash, &mut enc, &mut limout, m) {
+                        Ok(()) => written += m as u64,
+                        Err(e) => return fail(written, &dsp, e),
                     }
                 }
                 return match enc.finish() {

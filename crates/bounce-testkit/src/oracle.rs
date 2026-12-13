@@ -44,6 +44,39 @@ pub fn run(args: &[&str]) {
     assert!(out.status.success(), "oracle ffmpeg {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
 }
 
+/// Independent BS.1770 measurement with the oracle's `loudnorm` analysis pass:
+/// (integrated LUFS, true peak dBTP), each with 2 decimals.
+pub fn loudness(path: &Path) -> (f64, f64) {
+    let out = Command::new(oracle_exe())
+        .args(["-hide_banner", "-nostats", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-af", "loudnorm=print_format=json", "-f", "null", "-"])
+        .output()
+        .expect("spawn oracle ffmpeg");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let get = |key: &str| -> f64 {
+        let k = format!("\"{key}\" : \"");
+        let i = err.find(&k).unwrap_or_else(|| panic!("{key} missing in loudnorm output:\n{err}")) + k.len();
+        err[i..].split('"').next().unwrap().trim().parse().unwrap()
+    };
+    (get("input_i"), get("input_tp"))
+}
+
+/// Container tags as the oracle sees them (lower-cased keys).
+pub fn tags(path: &Path) -> std::collections::BTreeMap<String, String> {
+    let out = Command::new(oracle_exe())
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-f", "ffmetadata", "-"])
+        .output()
+        .expect("spawn oracle ffmpeg");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect()
+}
+
 /// Returns (stdout, stderr) of an oracle run that is allowed to fail.
 pub fn run_capture(args: &[&str]) -> (bool, String, String) {
     let out = Command::new(oracle_exe()).args(["-nostdin", "-hide_banner"]).args(args).output().expect("spawn oracle ffmpeg");

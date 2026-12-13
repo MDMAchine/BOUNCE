@@ -24,6 +24,15 @@ pub fn esc(s: &str) -> String {
     o
 }
 
+/// JSON has no -inf/NaN: silent sources report null.
+fn num(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.3}")
+    } else {
+        "null".into()
+    }
+}
+
 fn opt<T: ToString>(v: Option<T>) -> String {
     v.map(|x| x.to_string()).unwrap_or_else(|| "null".into())
 }
@@ -74,8 +83,21 @@ pub fn report(r: &JobReport) -> String {
             )
         })
         .collect();
+    let loud = match &r.loudness {
+        Some(g) => format!(
+            "{{\"source_lufs\":{},\"source_tp_dbtp\":{},\"gain_db\":{:.3},\"limited\":{},\"out_lufs\":{},\"out_tp_dbtp\":{},\"album_lufs\":{}}}",
+            num(g.source_lufs),
+            num(g.source_tp_dbtp),
+            g.gain_db,
+            g.limit,
+            num(g.out_lufs),
+            num(g.out_tp_dbtp),
+            g.album.map(|a| num(a.0)).unwrap_or_else(|| "null".into())
+        ),
+        None => "null".into(),
+    };
     format!(
-        "{{\"input\":{},\"source\":{},\"frames_decoded\":{},\"decode_passes\":{},\"decode_errors\":{},\"elapsed_s\":{:.4},\"realtime_factor\":{:.1},\"ok\":{},\"warnings\":{},\"outputs\":[{}]}}",
+        "{{\"input\":{},\"source\":{},\"frames_decoded\":{},\"decode_passes\":{},\"decode_errors\":{},\"elapsed_s\":{:.4},\"realtime_factor\":{:.1},\"ok\":{},\"loudness\":{},\"warnings\":{},\"outputs\":[{}]}}",
         esc(&r.input.to_string_lossy()),
         src,
         r.frames_decoded,
@@ -84,6 +106,7 @@ pub fn report(r: &JobReport) -> String {
         r.elapsed_s,
         r.realtime_factor(),
         r.ok(),
+        loud,
         strs(&r.warnings),
         outs.join(",")
     )
