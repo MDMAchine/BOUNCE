@@ -36,6 +36,7 @@ dependencies = [
  "bounce-analyze",
  "bounce-codec",
  "bounce-dsp",
+ "bounce-shell",
  "bounce-testkit",
 ]
 
@@ -43,6 +44,16 @@ dependencies = [
 name = "bounce-dsp"
 version = "0.1.0"
 dependencies = [
+ "bounce-testkit",
+]
+
+[[package]]
+name = "bounce-ffi"
+version = "0.1.0"
+dependencies = [
+ "bounce-codec",
+ "bounce-core",
+ "bounce-ipc",
  "bounce-testkit",
 ]
 

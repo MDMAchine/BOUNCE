@@ -24,6 +24,9 @@ USAGE:
   bounce-cli libs                 codec library versions and licences in use
   bounce-cli serve [--log F] [--idle-exit MS] [--coalesce MS]
                                   headless single-instance receiver for Explorer / app batches
+                                  (--run converts them through the queue; --journal F resumes)
+  bounce-cli queue --journal F [--preset ID] [--priority N] [--workers N] [--json] [files...]
+                                  journalled batch queue: add files, run until idle, resume after a crash
 
 JOB OPTIONS (before the first -o):
   --stream N            use the Nth audio stream (0-based)
@@ -73,6 +76,7 @@ fn main() -> ExitCode {
         "streams" => cmd_streams(rest),
         "libs" => cmd_libs(),
         "serve" => serve::cmd_serve(rest, None),
+        "queue" => serve::cmd_queue(rest),
         // How the Explorer menu launches BOUNCE on a cold start.
         "--batch-list" => match rest.split_first() {
             Some((list, more)) => serve::cmd_serve(more, Some(list)),

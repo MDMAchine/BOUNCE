@@ -15,3 +15,5 @@ bounce-analyze.workspace = true
 bounce-testkit.workspace = true
 bounce-codec.workspace = true
 bounce-analyze.workspace = true
+# Only for the test that keeps the Explorer menu's preset verbs in sync with the built-in presets.
+bounce-shell = { path = "../../shell/win" }

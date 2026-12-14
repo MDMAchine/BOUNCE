@@ -19,6 +19,11 @@ struct Opts {
     log: Option<PathBuf>,
     idle_exit: Option<Duration>,
     coalesce: Duration,
+    /// Convert the batches through the queue (else only log them).
+    run: bool,
+    journal: Option<PathBuf>,
+    /// Preset used for the "open" verb in headless mode (there is no UI to pick one).
+    open_preset: String,
 }
 
 fn env_ms(k: &str) -> Option<u64> {
@@ -31,6 +36,9 @@ fn parse(rest: &[String], list_first: Option<&String>) -> Result<Opts, String> {
         log: std::env::var_os("BOUNCE_SERVE_LOG").map(PathBuf::from),
         idle_exit: env_ms("BOUNCE_SERVE_IDLE_MS").map(Duration::from_millis),
         coalesce: Duration::from_millis(env_ms("BOUNCE_SERVE_COALESCE_MS").unwrap_or(250)),
+        run: std::env::var("BOUNCE_SERVE_RUN").is_ok_and(|v| v == "1"),
+        journal: std::env::var_os("BOUNCE_SERVE_JOURNAL").map(PathBuf::from),
+        open_preset: std::env::var("BOUNCE_SERVE_OPEN_PRESET").unwrap_or_else(|_| "flac".into()),
     };
     let mut it = rest.iter();
     let num = |v: Option<&String>, k: &str| -> Result<u64, String> { v.and_then(|s| s.parse().ok()).ok_or(format!("{k} needs milliseconds")) };
@@ -40,6 +48,9 @@ fn parse(rest: &[String], list_first: Option<&String>) -> Result<Opts, String> {
             "--log" => o.log = Some(PathBuf::from(it.next().ok_or("--log needs a file")?)),
             "--idle-exit" => o.idle_exit = Some(Duration::from_millis(num(it.next(), "--idle-exit")?)),
             "--coalesce" => o.coalesce = Duration::from_millis(num(it.next(), "--coalesce")?),
+            "--run" => o.run = true,
+            "--journal" => o.journal = Some(PathBuf::from(it.next().ok_or("--journal needs a file")?)),
+            "--open-preset" => o.open_preset = it.next().ok_or("--open-preset needs a preset id")?.clone(),
             s => return Err(format!("unknown serve option '{s}'")),
         }
     }
@@ -100,17 +111,85 @@ pub fn cmd_serve(rest: &[String], list_first: Option<&String>) -> Result<u8, Str
         Role::Owner(s) => s,
     };
     log_line(&o.log, &format!("start\t{pid}\towner"));
+    let queue = if o.run { Some(open_queue(o.journal.clone(), None)?) } else { None };
     let wait = o.idle_exit.unwrap_or(Duration::from_secs(3600 * 24 * 365));
     loop {
         match server.recv_coalesced(wait, o.coalesce) {
-            Some(r) => log_line(
-                &o.log,
-                &format!("batch\t{pid}\t{}\t{}\t{}\t{}\t{:016x}", r.id, r.batch.verb, r.parts, r.batch.paths.len(), batch_hash(&r.batch)),
-            ),
+            Some(r) => {
+                log_line(
+                    &o.log,
+                    &format!("batch\t{pid}\t{}\t{}\t{}\t{}\t{:016x}", r.id, r.batch.verb, r.parts, r.batch.paths.len(), batch_hash(&r.batch)),
+                );
+                if let Some(q) = &queue {
+                    let verb = if r.batch.verb == "open" { format!("preset:{}", o.open_preset) } else { r.batch.verb.clone() };
+                    q.add_batch(&verb, &r.batch.paths, 0);
+                }
+            }
+            // Idle: exit only once nothing is converting either.
+            None if queue.as_ref().is_some_and(|q| !q.wait_idle(Duration::ZERO)) => continue,
             None => {
+                if let Some(q) = &queue {
+                    let s = q.snapshot();
+                    let n = |st: &str| s.iter().filter(|i| i.state.name() == st).count();
+                    log_line(&o.log, &format!("queue\t{pid}\t{}\t{}\t{}", n("done"), n("failed"), s.len()));
+                }
                 log_line(&o.log, &format!("exit\t{pid}\tidle"));
                 return Ok(0);
             }
         }
     }
+}
+
+fn open_queue(journal: Option<PathBuf>, workers: Option<usize>) -> Result<bounce_core::queue::Queue, String> {
+    let presets = match std::env::var_os("BOUNCE_PRESETS") {
+        Some(f) => bounce_core::preset::PresetStore::load(std::path::Path::new(&f))?,
+        None => bounce_core::preset::PresetStore::builtin_only(),
+    };
+    let mut cfg = bounce_core::queue::QueueConfig { journal, ..Default::default() };
+    if let Some(w) = workers {
+        cfg.workers = w;
+    }
+    bounce_core::queue::Queue::open(cfg, presets)
+}
+
+/// `bounce-cli queue --journal J [--preset ID] [--priority N] [--workers N] [--json] [files...]`
+/// Opens (and resumes) the journalled queue, adds the files, runs until idle. Exit 1 if anything failed.
+pub fn cmd_queue(rest: &[String]) -> Result<u8, String> {
+    let (mut journal, mut preset, mut prio, mut workers, mut json) = (None, None, 0i32, None, false);
+    let mut files = Vec::new();
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--journal" => journal = Some(PathBuf::from(it.next().ok_or("--journal needs a file")?)),
+            "--preset" => preset = Some(it.next().ok_or("--preset needs an id")?.clone()),
+            "--priority" => prio = it.next().and_then(|s| s.parse().ok()).ok_or("--priority needs an integer")?,
+            "--workers" => workers = Some(it.next().and_then(|s| s.parse().ok()).ok_or("--workers needs a number")?),
+            "--json" => json = true,
+            s if s.starts_with("--") => return Err(format!("unknown queue option '{s}'")),
+            s => files.push(s.to_string()),
+        }
+    }
+    if !files.is_empty() && preset.is_none() {
+        return Err("--preset is required when adding files".into());
+    }
+    let q = open_queue(journal, workers)?;
+    if q.resumed_count() > 0 {
+        eprintln!("resumed {} interrupted item(s)", q.resumed_count());
+    }
+    if let Some(p) = &preset {
+        if q.presets().read().unwrap().get(p).is_none() {
+            return Err(format!("unknown preset '{p}'"));
+        }
+        q.add_batch(&format!("preset:{p}"), &files, prio);
+    }
+    q.wait_idle(Duration::from_secs(3600 * 24 * 365));
+    let items = q.snapshot();
+    if json {
+        println!("{}", q.snapshot_json());
+    } else {
+        for i in &items {
+            println!("{:>4} {:<9} {:<10} {}  {}", i.id, i.state.name(), i.preset, i.input.display(), i.summary);
+        }
+    }
+    Ok(if items.iter().any(|i| matches!(i.state, bounce_core::queue::ItemState::Failed(_))) { 1 } else { 0 })
 }

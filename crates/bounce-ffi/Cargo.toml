@@ -1,0 +1,19 @@
+[package]
+name = "bounce-ffi"
+description = "BOUNCE C ABI for the Flutter UI (dart:ffi): JSON requests in, JSON replies out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "bounce_core_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bounce-core.workspace = true
+bounce-codec.workspace = true
+bounce-ipc.workspace = true
+
+[dev-dependencies]
+bounce-testkit.workspace = true

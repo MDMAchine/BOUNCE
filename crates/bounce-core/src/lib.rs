@@ -8,8 +8,11 @@ pub mod atomic;
 pub mod diagnose;
 pub mod engine;
 pub mod format;
+pub mod json;
 pub mod loudness;
 pub mod mp4;
+pub mod preset;
+pub mod queue;
 pub mod w64;
 
 pub use engine::{open_input, run, run_album, Job, JobControl, JobReport, OutputReport, OutputSpec, OutputStatus, Overwrite, Verify};

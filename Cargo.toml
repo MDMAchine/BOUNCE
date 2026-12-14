@@ -9,6 +9,7 @@ members = [
     "crates/bounce-cli",
     "crates/bounce-testkit",
     "crates/bounce-ipc",
+    "crates/bounce-ffi",
     "shell/win",
 ]
 

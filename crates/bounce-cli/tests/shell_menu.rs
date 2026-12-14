@@ -129,6 +129,7 @@ fn read_log(p: &Path) -> ServeLog {
             ["start", _, "owner"] => l.owners += 1,
             ["start", _, "forwarded", _] => l.forwarded += 1,
             ["exit", _, "idle"] => l.idle_exits += 1,
+            ["queue", _, _, _, _] => {} // run-mode summary; checked by the e2e test directly
             ["batch", _, _, verb, parts, count, hash] => l.batches.push((verb.to_string(), parts.parse().unwrap(), count.parse().unwrap(), hash.to_string())),
             _ => panic!("unexpected serve log line: {line}"),
         }
@@ -164,6 +165,9 @@ fn test_env(dir: &Path, tag: &str) -> Env {
     for (k, v) in &vars {
         std::env::set_var(k, v);
     }
+    // Log-only receiver unless a test opts into converting.
+    std::env::remove_var("BOUNCE_SERVE_RUN");
+    std::env::remove_var("BOUNCE_SERVE_JOURNAL");
     Env { vars }
 }
 
@@ -258,6 +262,71 @@ fn explorer_command_500_items_is_one_batch_one_process() {
         }
         assert_eq!(list_dir_files(&dir), 0, "start-up list file not cleaned up");
         assert_eq!(bounce_shell::live_objects(), 0, "leaked COM objects");
+    }
+}
+
+// ------------------------------------------------------------------------------------------ test 1b
+
+/// Explorer menu -> pipe -> queue -> engine: the selected WAVs come out as bit-exact FLACs.
+#[test]
+fn explorer_flac_leaf_produces_bit_exact_files() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch_dir("shell_e2e");
+    let env = test_env(&dir, "e2e");
+    std::env::set_var("BOUNCE_SERVE_RUN", "1");
+    std::env::set_var("BOUNCE_SERVE_JOURNAL", backslashed(&dir.join("queue.journal")));
+    let log = PathBuf::from(env.get("BOUNCE_SERVE_LOG"));
+    let sel = backslashed(&dir.join("selection"));
+    std::fs::create_dir_all(&sel).unwrap();
+    let mut files = Vec::new();
+    for i in 0..3u64 {
+        let mut b = bounce_testkit::signal::program(44100 * 2, 44100.0, 2, 0.5, 40 + i);
+        b.iter_mut().for_each(|p| bounce_testkit::signal::quantize_int(p, 16));
+        let p = sel.join(format!("{i} Sigur Rós ñ.wav"));
+        bounce_testkit::wav::write_wav_repeat(&p, 44100, &b, 1, 16);
+        files.push(p.to_string_lossy().into_owned());
+    }
+    unsafe {
+        assert!(CoInitializeEx(std::ptr::null_mut(), 2) >= 0);
+        let mut fac = std::ptr::null_mut();
+        assert_eq!(bounce_shell::DllGetClassObject(&CLSID_BOUNCE_MENU, &IID_ICLASSFACTORY, &mut fac), S_OK);
+        type CreateFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> i32;
+        type EnumFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+        type NextFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32;
+        type InvokeFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+        let mut root = std::ptr::null_mut();
+        assert_eq!(vf::<CreateFn>(fac, 3)(fac, std::ptr::null_mut(), &IID_IEXPLORERCOMMAND, &mut root), S_OK);
+        release(fac);
+        let mut en = std::ptr::null_mut();
+        assert_eq!(vf::<EnumFn>(root, 10)(root, &mut en), S_OK);
+        // Entry 1 of the built-in menu is "Convert to FLAC (lossless)" (preset:flac).
+        let mut leaf = std::ptr::null_mut();
+        let mut got = 0;
+        vf::<NextFn>(en, 3)(en, 1, &mut leaf, &mut got);
+        release(leaf);
+        vf::<NextFn>(en, 3)(en, 1, &mut leaf, &mut got);
+        assert_eq!(got, 1);
+        let arr = shell_array(&files);
+        let t0 = Instant::now();
+        assert_eq!(vf::<InvokeFn>(leaf, 8)(leaf, arr, std::ptr::null_mut()), S_OK);
+        let l = wait_log(&log, Duration::from_secs(60), |l| l.idle_exits >= 1);
+        println!("explorer -> 3 FLACs in {:.2}s; serve log {:?}", t0.elapsed().as_secs_f64(), l.batches);
+        release(arr);
+        release(leaf);
+        release(en);
+        release(root);
+        let qline = std::fs::read_to_string(&log).unwrap().lines().find(|x| x.starts_with("queue\t")).map(str::to_string);
+        println!("queue summary line: {qline:?}");
+        assert_eq!(l.batches.len(), 1);
+        assert!(qline.is_some_and(|q| q.ends_with("\t3\t0\t3")), "queue did not report 3 done / 0 failed");
+    }
+    for f in &files {
+        let flac = Path::new(f).with_extension("flac");
+        let got = bounce_testkit::oracle::decode(&flac, 2);
+        // Reference: the oracle's decode of the source WAV itself.
+        let (bad, _) = bounce_testkit::compare_exact(&bounce_testkit::oracle::decode(Path::new(f), 2), &got);
+        println!("  {} -> {} frames, mismatches {bad}", flac.file_name().unwrap().to_string_lossy(), got[0].len());
+        assert_eq!(bad, 0);
     }
 }
 
