@@ -6,6 +6,7 @@ version = 4
 name = "bounce-analyze"
 version = "0.1.0"
 dependencies = [
+ "bounce-dsp",
  "bounce-testkit",
 ]
 
@@ -30,6 +31,7 @@ dependencies = [
 name = "bounce-core"
 version = "0.1.0"
 dependencies = [
+ "bounce-analyze",
  "bounce-codec",
  "bounce-dsp",
  "bounce-testkit",
