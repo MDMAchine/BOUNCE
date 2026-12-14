@@ -1,0 +1,22 @@
+name: bounce
+description: "BOUNCE offline audio converter"
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.8.1
+
+# Deliberately tiny: the engine is Rust (bounce_core_ffi.dll) reached through dart:ffi.
+# No network, analytics or plugin packages.
+dependencies:
+  flutter:
+    sdk: flutter
+  ffi: ^2.1.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

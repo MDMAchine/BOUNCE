@@ -259,6 +259,110 @@ pub unsafe extern "C" fn bounce_free(s: *mut c_char) {
     }
 }
 
+/// Parses a GetOpenFileNameW multi-select buffer: `dir\0file1\0file2\0\0`, or `fullpath\0\0`.
+pub fn parse_multiselect(buf: &[u16]) -> Vec<String> {
+    let parts: Vec<String> = buf.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
+    match parts.len() {
+        0 => vec![],
+        1 => parts,
+        _ => parts[1..].iter().map(|f| format!("{}\\{f}", parts[0].trim_end_matches('\\'))).collect(),
+    }
+}
+
+#[cfg(windows)]
+fn pick_files_impl(title: &str) -> Result<Vec<String>, String> {
+    #[repr(C)]
+    struct OpenFileNameW {
+        struct_size: u32,
+        owner: isize,
+        instance: isize,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_cust_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        cust_data: isize,
+        hook: isize,
+        template_name: *const u16,
+        reserved_ptr: isize,
+        reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(r: *mut std::ffi::c_void, model: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+    }
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_ALLOWMULTISELECT: u32 = 0x200;
+    const OFN_FILEMUSTEXIST: u32 = 0x1000;
+    const OFN_PATHMUSTEXIST: u32 = 0x800;
+    let exts = "*.wav;*.w64;*.rf64;*.bwf;*.aif;*.aiff;*.caf;*.flac;*.m4a;*.m4b;*.mp4;*.mov;*.mkv;*.mka;*.webm;*.avi;*.wmv;*.wma;*.mp3;*.mp2;*.aac;*.ac3;*.eac3;*.dts;*.ogg;*.oga;*.opus;*.wv;*.ape;*.tta;*.dsf;*.dff;*.mpc";
+    let filter: Vec<u16> = format!("Audio and video\0{exts}\0All files\0*.*\0\0").encode_utf16().collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1 << 17];
+    unsafe {
+        CoInitializeEx(std::ptr::null_mut(), 2); // apartment; harmless if already initialised
+        let mut ofn: OpenFileNameW = std::mem::zeroed();
+        ofn.struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+        ofn.owner = GetForegroundWindow();
+        ofn.filter = filter.as_ptr();
+        ofn.filter_index = 1;
+        ofn.file = buf.as_mut_ptr();
+        ofn.max_file = buf.len() as u32;
+        ofn.title = title_w.as_ptr();
+        ofn.flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            let e = CommDlgExtendedError();
+            return if e == 0 { Ok(vec![]) } else { Err(format!("file dialog error {e:#x}")) };
+        }
+    }
+    Ok(parse_multiselect(&buf))
+}
+
+/// Native multi-select "Add files" dialog. Returns `{"ok":true,"paths":[...]}` (empty when cancelled).
+/// Standalone (no handle) so the UI can call it from a background isolate.
+///
+/// # Safety
+/// `title` is NULL or a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn bounce_pick_files(title: *const c_char) -> *mut c_char {
+    let t = if title.is_null() { "Add audio or video files".to_string() } else { CStr::from_ptr(title).to_string_lossy().into_owned() };
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(windows)]
+        {
+            pick_files_impl(&t)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = t;
+            Err::<Vec<String>, String>("file dialog not available on this platform".into())
+        }
+    }));
+    out(match r {
+        Ok(Ok(p)) => Value::obj([("ok", true.into()), ("paths", Value::Arr(p.into_iter().map(Value::from).collect()))]),
+        Ok(Err(e)) => err(e),
+        Err(_) => err("internal error (panic) in bounce_pick_files"),
+    })
+}
+
 /// Stops the pipe listener and the queue. Running jobs stay `pending` in the journal (resumed next time).
 ///
 /// # Safety

@@ -119,6 +119,18 @@ fn bridge_runs_the_queue_and_reports_errors_as_json() {
 }
 
 #[test]
+fn file_dialog_buffer_parsing() {
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    let single = w("C:\\Music\\Björk.flac\0\0");
+    assert_eq!(bounce_core_ffi::parse_multiselect(&single), ["C:\\Music\\Björk.flac"]);
+    let multi = w("C:\\Music\0a.wav\0ジ b.flac\0\0");
+    assert_eq!(bounce_core_ffi::parse_multiselect(&multi), ["C:\\Music\\a.wav", "C:\\Music\\ジ b.flac"]);
+    let root = w("C:\\\0a.wav\0b.wav\0\0");
+    assert_eq!(bounce_core_ffi::parse_multiselect(&root), ["C:\\a.wav", "C:\\b.wav"]);
+    assert!(bounce_core_ffi::parse_multiselect(&w("\0\0")).is_empty());
+}
+
+#[test]
 fn bridge_owns_the_pipe_and_a_second_launch_forwards() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch_dir("ffi_pipe");

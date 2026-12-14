@@ -573,7 +573,19 @@ fn worker(sh: Arc<(Mutex<Shared>, Condvar)>, presets: Arc<RwLock<PresetStore>>, 
                     let written = rep.outputs.iter().filter(|o| o.status == OutputStatus::Written).count();
                     let skipped = rep.outputs.iter().filter(|o| matches!(o.status, OutputStatus::Skipped(_))).count();
                     let exact = rep.outputs.iter().filter(|o| o.bit_exact == Some(true)).count();
-                    let summary = format!("{written} written, {skipped} skipped, {exact} verified bit-exact, {:.0}x realtime", rep.realtime_factor());
+                    let length_only = rep.outputs.iter().filter(|o| o.bit_exact.is_none() && o.frames_verified.is_some()).count();
+                    let mut parts = vec![format!("{written} written")];
+                    if skipped > 0 {
+                        parts.push(format!("{skipped} skipped (already there)"));
+                    }
+                    if exact > 0 {
+                        parts.push(format!("{exact} verified bit-exact"));
+                    }
+                    if length_only > 0 {
+                        parts.push(format!("{length_only} length verified"));
+                    }
+                    parts.push(format!("{:.0}x realtime", rep.realtime_factor()));
+                    let summary = parts.join(", ");
                     if ctl.cancelled() || rep.outputs.iter().any(|o| o.status == OutputStatus::Cancelled) {
                         (ItemState::Cancelled, summary, vec![])
                     } else if let Some(e) = rep.outputs.iter().find_map(|o| if let OutputStatus::Failed(e) = &o.status { Some(e.clone()) } else { None }) {

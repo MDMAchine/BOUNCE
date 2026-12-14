@@ -346,6 +346,13 @@ Each sub-slice is one or more local commits, each green with printed numbers.
   cargo network access and extra crates).
 - The shell tests run their Explorer-side half with **Explorer's own token** (elevated and SAFER-restricted
   processes ignore HKCU COM classes).
+- **No Flutter plugins.**
+  - Drag-and-drop is native in the runner (`WM_DROPFILES`).
+  - The file dialog is `GetOpenFileNameW` in the Rust bridge.
+  - Presets and the queue live in the engine. JSON comes from BOUNCE's own strict reader; there is no SQLite.
+- **Flutter Windows build without the VS "C++ CMake tools" component:** `tools/build_app.ps1` runs Flutter's
+  own CMake configure and build steps with the standalone CMake when `flutter build windows` refuses the
+  toolchain.
 
 ## 8. Decisions needed from Alex
 1. **GO on stack A** (Rust core + Flutter UI).
