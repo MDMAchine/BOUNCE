@@ -14,3 +14,4 @@ bounce-analyze.workspace = true
 [dev-dependencies]
 bounce-testkit.workspace = true
 bounce-codec.workspace = true
+bounce-analyze.workspace = true

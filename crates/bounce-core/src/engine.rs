@@ -248,7 +248,9 @@ struct BranchResult {
     clipped: u64,
     error: Option<String>,
     cancelled: bool,
-    /// Encoder frame length (AAC 1024, MP3 1152, ...); 0 for variable/unknown.
+    /// Encoder frame length (AAC 1024, MP3 1152, ...); 0 for variable/unknown. Carried for the
+    /// progress/diagnostics UI (Slice 2); not read by the engine itself yet.
+    #[allow(dead_code)]
     frame_size: u32,
 }
 
@@ -699,6 +701,11 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
         }
     }
 
+    // Lossy->lossless guard: a "lossless" source feeding lossless outputs gets the slope-aware
+    // transcode detector tapped into this same decode pass (no extra pass).
+    let mut bw_tap = (!src.is_lossy && opened.iter().any(|p| p.format.lossless()))
+        .then(|| bounce_analyze::bandwidth::BandwidthAnalyzer::new(src.sample_rate, ch));
+
     // ---- decode once, broadcast
     let mut cancelled = false;
     let mut decode_error: Option<String> = None;
@@ -714,6 +721,10 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
             Ok(0) => break,
             Ok(n) => {
                 ctl.frames_done.fetch_add(n as u64, Ordering::Relaxed);
+                if let Some(t) = bw_tap.as_mut() {
+                    let refs: Vec<&[f64]> = buf.planes.iter().map(|p| &p[..n]).collect();
+                    t.add(&refs, n);
+                }
                 let chunk = Arc::new(buf);
                 for slot in live.iter_mut() {
                     if let Some(tx) = slot {
@@ -739,6 +750,24 @@ pub fn run(job: &Job, ctl: &JobControl) -> Result<JobReport, EngineError> {
         }
     }
     drop(live); // disconnect: branches without End abort
+    if let Some(t) = bw_tap.take() {
+        let b = t.finish();
+        if b.verdict != bounce_analyze::bandwidth::Verdict::Clean {
+            let msg = format!(
+                "source looks like a lossy transcode ({:?}): brickwall at {:.1} kHz, {:.0} dB/oct, {} ; a lossless output cannot restore what was removed",
+                b.verdict,
+                b.cutoff_hz.unwrap_or(0.0) / 1000.0,
+                b.slope_db_oct,
+                b.source_class.clone().unwrap_or_default()
+            );
+            for p in &opened {
+                if p.format.lossless() {
+                    reports[p.idx].warnings.push(msg.clone());
+                }
+            }
+            job_warnings.push(msg);
+        }
+    }
     let frames_decoded = decoder.frames_out();
     let decode_errors = decoder.decode_errors();
     let results: Vec<BranchResult> = handles

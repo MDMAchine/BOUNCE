@@ -4,6 +4,11 @@
 target-dir = "C:/MD_FastScratch/bounce_build/target"
 jobs = 8
 
+# x86-64-v2 (SSE4.2, every x86 CPU since ~2009): f64::round becomes an inline instruction instead of a
+# libm call, which matters in per-sample quantisation/dither loops.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
 [env]
 # Prefix produced by third_party/build_windows.ps1 (FFmpeg/LAME/soxr DLLs, import libs, headers).
 BOUNCE_DEPS_DIR = { value = "C:/MD_FastScratch/bounce_build/prefix", force = false }

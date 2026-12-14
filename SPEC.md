@@ -315,6 +315,28 @@ Each sub-slice is one or more local commits, each green with printed numbers.
 
 ---
 
+## 7b. As-built deviations after Slice 1 (2026-12-13)
+- **No Docker.** Alex's ruling. FFmpeg/LAME/soxr/opus/ogg/vorbis are built natively with MSVC 14.44; a
+  minimal MSYS2 is used only as FFmpeg's configure shell (`third_party/build_windows.ps1`).
+- **Zero third-party runtime crates.** The workstation firewall blocks `cargo.exe`. I didn't touch it; the only
+  crates are `cc`/`find-msvc-tools`/`shlex` (build-time), vendored with verified checksums in scratch. This
+  replaces the planned `ebur128`, `realfft`, `lofty`, `rayon`, `clap`, `rusqlite` and `notify`. BOUNCE's own MPL code
+  now covers:
+  - the BS.1770 meter, FFT, threads/channels and CLI parsing;
+  - the MP4 atom writer.
+
+  The planned `lofty` (tags), `rusqlite` (journal) and `notify` (watch folders) are still to be decided for
+  Slice 3/4: own code or a vendored crate.
+- **The FFmpeg boundary is a C shim** (`bounce_av.c`) instead of bindgen (no libclang on the box).
+- **APE is decoded with the Monkey's Audio SDK.** FFmpeg's `ape` decoder mis-decodes or cannot open
+  current 24/32-bit and multichannel files.
+- **True peak at 8x** below 96 kHz (BS.1770-4 asks for at least 4x).
+- **DSD output is 88.2/96 kHz**, with the 30-44 kHz noise hump removed (the plan assumed 176.4 kHz); the engine resamples
+  from there.
+- **AAC-in-MP4 gapless:** BOUNCE writes a sample-exact edit list plus iTunSMPB, and its own decoder applies the end
+  trim (FFmpeg trims only the priming).
+- **Symphonia** (oracle) was not vendored; the oracle is the separate ffmpeg.exe and the Monkey's Audio SDK.
+
 ## 8. Decisions needed from Alex
 1. **GO on stack A** (Rust core + Flutter UI).
 2. **GO on inbound downloads:** rustup + crates, Flutter pub packages, Docker base images, and pinned source tarballs for FFmpeg, LAME, libopus, libogg, libvorbis, libsoxr and the Monkey's Audio SDK. Nothing goes outbound.

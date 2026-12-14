@@ -18,6 +18,7 @@ BOUNCE command-line converter (offline, no telemetry). https://mdmachine.audio
 USAGE:
   bounce-cli convert <input> [job options] -o <output> [output options] [-o <output> [output options] ...]
   bounce-cli info <file>          stream and codec details
+  bounce-cli analyze <file> [--json]   loudness, true peak, clipping, fake-lossless/transcode check
   bounce-cli streams <file>       list all streams (audio track picker for video files)
   bounce-cli libs                 codec library versions and licences in use
 
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         "convert" => cmd_convert(rest),
         "album" => cmd_album(rest),
         "info" => cmd_info(rest),
+        "analyze" | "analyse" => cmd_analyze(rest),
         "streams" => cmd_streams(rest),
         "libs" => cmd_libs(),
         "-h" | "--help" | "help" => {
@@ -200,6 +202,55 @@ fn cmd_info(rest: &[String]) -> Result<u8, String> {
     println!("frames:      {}", i.total_frames.map(|f| f.to_string()).unwrap_or_else(|| "unknown".into()));
     println!("bit rate:    {} b/s", i.bit_rate);
     println!("audio streams in file: {}", i.audio_stream_count);
+    Ok(0)
+}
+
+fn cmd_analyze(rest: &[String]) -> Result<u8, String> {
+    let mut path = None;
+    let mut stream = None;
+    let mut as_json = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--stream" => stream = Some(it.next().ok_or("--stream needs a number")?.parse().map_err(|_| "--stream needs a number")?),
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
+            s => path = Some(PathBuf::from(s)),
+        }
+    }
+    let p = path.ok_or("analyze needs a file")?;
+    let d = bounce_core::diagnose(&p, stream, &JobControl::default())?;
+    let b = &d.bandwidth;
+    if as_json {
+        println!("{}", json::diagnostics(&p, &d));
+        return Ok(0);
+    }
+    println!("file:          {}", p.display());
+    println!("source:        {} / {}, {} Hz, {} ch", d.source.format, d.source.codec, d.source.sample_rate, d.source.channels);
+    println!("loudness:      {:.2} LUFS integrated, {:.2} LUFS momentary max", d.integrated_lufs, d.momentary_max_lufs);
+    println!("true peak:     {:.2} dBTP (8x oversampled)", d.true_peak_dbtp);
+    println!("clipping:      {} clipped runs ({} samples), {} inter-sample overs", d.clip.clipped_runs, d.clip.clipped_samples, d.clip.isp_events);
+    println!(
+        "bandwidth:     {:?}{}",
+        b.verdict,
+        b.cutoff_hz.map(|c| format!(" - brickwall at {:.1} kHz ({})", c / 1000.0, b.source_class.clone().unwrap_or_default())).unwrap_or_default()
+    );
+    println!(
+        "  evidence:    slope {:.0} dB/oct, depth {:.1} dB, floor-flatness {:.1} dB, alive {:.1} dB, frame consistency {:.0}%  [cliff {} depth {} floor {} alive {} consistent {}]",
+        b.slope_db_oct,
+        b.depth_db,
+        b.flatness_db,
+        b.alive_db,
+        b.consistency * 100.0,
+        b.conditions[0],
+        b.conditions[1],
+        b.conditions[2],
+        b.conditions[3],
+        b.conditions[4]
+    );
+    if d.source.is_lossy {
+        println!("note:          the source codec itself is lossy; converting it to a lossless format only makes it bigger");
+    }
     Ok(0)
 }
 

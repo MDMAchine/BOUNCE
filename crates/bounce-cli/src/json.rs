@@ -24,6 +24,34 @@ pub fn esc(s: &str) -> String {
     o
 }
 
+pub fn diagnostics(path: &std::path::Path, d: &bounce_core::Diagnostics) -> String {
+    let b = &d.bandwidth;
+    format!(
+        "{{\"file\":{},\"format\":{},\"codec\":{},\"sample_rate\":{},\"channels\":{},\"lossy_codec\":{},\"integrated_lufs\":{},\"momentary_max_lufs\":{},\"true_peak_dbtp\":{},\"clipped_runs\":{},\"clipped_samples\":{},\"isp_events\":{},\"bandwidth\":{{\"verdict\":{},\"cutoff_hz\":{},\"slope_db_oct\":{:.1},\"depth_db\":{:.1},\"floor_flatness_db\":{:.1},\"alive_db\":{:.1},\"consistency\":{:.3},\"conditions\":[{}],\"source_class\":{}}}}}",
+        esc(&path.to_string_lossy()),
+        esc(&d.source.format),
+        esc(&d.source.codec),
+        d.source.sample_rate,
+        d.source.channels,
+        d.source.is_lossy,
+        num(d.integrated_lufs),
+        num(d.momentary_max_lufs),
+        num(d.true_peak_dbtp),
+        d.clip.clipped_runs,
+        d.clip.clipped_samples,
+        d.clip.isp_events,
+        esc(&format!("{:?}", b.verdict)),
+        b.cutoff_hz.map(|c| format!("{c:.0}")).unwrap_or_else(|| "null".into()),
+        b.slope_db_oct,
+        b.depth_db,
+        b.flatness_db,
+        b.alive_db,
+        b.consistency,
+        b.conditions.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","),
+        b.source_class.as_ref().map(|s| esc(s)).unwrap_or_else(|| "null".into())
+    )
+}
+
 /// JSON has no -inf/NaN: silent sources report null.
 fn num(v: f64) -> String {
     if v.is_finite() {

@@ -45,8 +45,17 @@ static void copy_str(char *dst, size_t cap, const char *src)
     snprintf(dst, cap, "%s", src);
 }
 
+/* Round-half-to-even without a CRT call (nearbyint is a library call on MSVC). Exact for |v| < 2^51,
+ * which covers every integer sample format we write. Requires strict FP (no /fp:fast). */
+static inline double fast_round(double v)
+{
+    const double magic = 6755399441055744.0; /* 1.5 * 2^52 */
+    return (v + magic) - magic;
+}
+
 /* Converts nb samples of one channel from an AVFrame-style buffer to double. Exact for every
- * integer and float format: int16/2^15, int32/2^31, u8 via (v-128)/2^7, float widened. */
+ * integer and float format: int16/2^15, int32/2^31, u8 via (v-128)/2^7, float widened. The scale
+ * factors are exact powers of two, so multiplying by the reciprocal is bit-identical to dividing. */
 static void to_double(enum AVSampleFormat fmt, const uint8_t *const *data, int ch, int channels, int nb,
                       double *dst)
 {
@@ -57,10 +66,10 @@ static void to_double(enum AVSampleFormat fmt, const uint8_t *const *data, int c
         const uint8_t *base = planar ? data[ch] : data[0];
         size_t idx = planar ? (size_t)i : (size_t)i * (size_t)channels + (size_t)ch;
         switch (pf) {
-        case AV_SAMPLE_FMT_U8:  dst[i] = ((double)base[idx] - 128.0) / 128.0; break;
-        case AV_SAMPLE_FMT_S16: dst[i] = (double)((const int16_t *)base)[idx] / 32768.0; break;
-        case AV_SAMPLE_FMT_S32: dst[i] = (double)((const int32_t *)base)[idx] / 2147483648.0; break;
-        case AV_SAMPLE_FMT_S64: dst[i] = (double)((const int64_t *)base)[idx] / 9223372036854775808.0; break;
+        case AV_SAMPLE_FMT_U8:  dst[i] = ((double)base[idx] - 128.0) * (1.0 / 128.0); break;
+        case AV_SAMPLE_FMT_S16: dst[i] = (double)((const int16_t *)base)[idx] * (1.0 / 32768.0); break;
+        case AV_SAMPLE_FMT_S32: dst[i] = (double)((const int32_t *)base)[idx] * (1.0 / 2147483648.0); break;
+        case AV_SAMPLE_FMT_S64: dst[i] = (double)((const int64_t *)base)[idx] * (1.0 / 9223372036854775808.0); break;
         case AV_SAMPLE_FMT_FLT: dst[i] = (double)((const float *)base)[idx]; break;
         case AV_SAMPLE_FMT_DBL: dst[i] = ((const double *)base)[idx]; break;
         default: dst[i] = 0.0; break;
@@ -82,17 +91,17 @@ static void from_double(enum AVSampleFormat fmt, uint8_t **data, int ch, int cha
         double x = src[i];
         switch (pf) {
         case AV_SAMPLE_FMT_U8: {
-            double v = nearbyint(x * 128.0) + 128.0;
+            double v = fast_round(x * 128.0) + 128.0;
             base[idx] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             break;
         }
         case AV_SAMPLE_FMT_S16: {
-            double v = nearbyint(x * 32768.0);
+            double v = fast_round(x * 32768.0);
             ((int16_t *)base)[idx] = (int16_t)(v < -32768.0 ? -32768.0 : v > 32767.0 ? 32767.0 : v);
             break;
         }
         case AV_SAMPLE_FMT_S32: {
-            double v = nearbyint(x * 2147483648.0);
+            double v = fast_round(x * 2147483648.0);
             ((int32_t *)base)[idx] =
                 (int32_t)(v < -2147483648.0 ? -2147483648.0 : v > 2147483647.0 ? 2147483647.0 : v);
             break;

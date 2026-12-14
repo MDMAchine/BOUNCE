@@ -104,9 +104,10 @@ fn fanout_rf64() {
     let block_frames = sr as usize * 10;
     let mut block = signal::program(block_frames, sr as f64, 2, 0.9, 7);
     block.iter_mut().for_each(|p| signal::quantize_int(p, 24));
-    // Source stays under 4 GB (plain RIFF); the 32-bit-float master doubles it past 4 GB -> RF64.
+    // Source stays under 4 GB (plain RIFF); the 32-bit-float master (8 B/frame) passes 4 GB -> RF64.
+    // 1200 x 10 s @ 48k = 576M frames: 3.46 GB of 24-bit source -> 4.61 GB float master.
     let src = dir.join("big.wav");
-    let frames = wav::write_wav_repeat(&src, sr, &block, 700, 24); // ~4.03 GB of 24-bit = ~5.4 GB float
+    let frames = wav::write_wav_repeat(&src, sr, &block, 1200, 24);
     let master = dir.join("big_master.wav");
     let mut child = Command::new(env!("CARGO_BIN_EXE_bounce-cli"))
         .arg("convert")

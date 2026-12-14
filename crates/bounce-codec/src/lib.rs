@@ -9,6 +9,8 @@ use std::ffi::{c_char, c_int, CStr, CString};
 use std::fmt;
 use std::path::Path;
 
+mod dsd;
+
 mod ffi {
     use std::ffi::{c_char, c_int, c_uint};
 
@@ -81,7 +83,6 @@ mod ffi {
         pub fn bav_dec_open(path: *const c_char, ord: c_int, out: *mut *mut BavDecoder, err: *mut c_char, errlen: c_int) -> c_int;
         pub fn bav_dec_info(d: *const BavDecoder, info: *mut BavStreamInfo) -> c_int;
         pub fn bav_dec_read(d: *mut BavDecoder, planes: *mut *mut f64, max_frames: c_int) -> c_int;
-        pub fn bav_dec_frames_out(d: *const BavDecoder) -> i64;
         pub fn bav_dec_decode_errors(d: *const BavDecoder) -> i64;
         pub fn bav_dec_close(d: *mut BavDecoder);
 
@@ -238,6 +239,7 @@ pub struct Decoder {
 enum Inner {
     Av { raw: *mut ffi::BavDecoder, ptrs: Vec<*mut f64> },
     Ape { h: *mut std::ffi::c_void, bytes: Vec<u8>, bits: u32, float: bool, signed8: bool, frames_out: u64 },
+    Dsd(Box<dsd::DsdState>),
 }
 
 // The C decoders are used from one thread at a time; they own no thread-affine state.
@@ -255,7 +257,31 @@ impl Decoder {
         if is_ape_file(path) {
             return Self::open_ape(path);
         }
+        if dsd::sniff(path) {
+            return Self::open_dsd(path);
+        }
         Self::open_av(path, audio_ordinal)
+    }
+
+    fn open_dsd(path: &Path) -> Result<Self> {
+        let s = dsd::DsdState::open(path).map_err(|e| CodecError { code: -22, msg: format!("DSD: {e}") })?;
+        let mult = s.dsd_rate / if s.dsd_rate % 44100 == 0 { 44100 } else { 48000 };
+        let info = StreamInfo {
+            sample_rate: s.out_rate,
+            channels: s.ch as u16,
+            channel_mask: 0,
+            total_frames: Some(s.total_frames()),
+            bits_per_raw: 0,
+            sample_kind: SampleKind::F64,
+            is_lossless: true,
+            is_lossy: false,
+            stream_index: 0,
+            audio_stream_count: 1,
+            bit_rate: s.dsd_rate as u64 * s.ch as u64,
+            codec: format!("dsd (DSD{mult} -> {} Hz, BOUNCE multistage decimator)", s.out_rate),
+            format: s.format.into(),
+        };
+        Ok(Self { inner: Inner::Dsd(Box::new(s)), info, limit: None, delivered: 0 })
     }
 
     fn open_ape(path: &Path) -> Result<Self> {
@@ -404,6 +430,10 @@ impl Decoder {
                 *frames_out += n as u64;
                 buf.frames = n;
             }
+            Inner::Dsd(s) => {
+                let n = s.read(&mut buf.planes, max).map_err(|e| CodecError { code: -5, msg: format!("DSD read: {e}") })?;
+                buf.frames = n;
+            }
         }
         Ok(buf.frames)
     }
@@ -416,7 +446,7 @@ impl Decoder {
     pub fn decode_errors(&self) -> u64 {
         match &self.inner {
             Inner::Av { raw, .. } => unsafe { ffi::bav_dec_decode_errors(*raw) as u64 },
-            Inner::Ape { .. } => 0,
+            Inner::Ape { .. } | Inner::Dsd(_) => 0,
         }
     }
 }
@@ -426,6 +456,7 @@ impl Drop for Decoder {
         match &self.inner {
             Inner::Av { raw, .. } => unsafe { ffi::bav_dec_close(*raw) },
             Inner::Ape { h, .. } => unsafe { ape_ffi::bape_dec_free(*h) },
+            Inner::Dsd(_) => {}
         }
     }
 }

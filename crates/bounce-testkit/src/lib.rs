@@ -8,6 +8,7 @@
 //! - the oracle decoder (the dev box's separate GPL ffmpeg.exe, run as a child process; never shipped),
 //! - measurements (FFT, RMS, THD+N, band energy) and file hashing.
 
+pub mod dsd;
 pub mod fft;
 pub mod measure;
 pub mod oracle;

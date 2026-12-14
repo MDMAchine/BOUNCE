@@ -4,4 +4,7 @@
 
 //! BOUNCE analysis: BS.1770-4 loudness + true peak (own implementation, no third-party crates).
 
+pub mod bandwidth;
+pub mod clip;
+pub mod fft;
 pub mod loudness;
