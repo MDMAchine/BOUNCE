@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 bounce-core.workspace = true
 bounce-codec.workspace = true
+bounce-ipc.workspace = true
 
 [dev-dependencies]
 bounce-testkit.workspace = true
+bounce-shell = { path = "../../shell/win" }

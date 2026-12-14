@@ -16,6 +16,8 @@ version = "0.1.0"
 dependencies = [
  "bounce-codec",
  "bounce-core",
+ "bounce-ipc",
+ "bounce-shell",
  "bounce-testkit",
 ]
 
@@ -45,8 +47,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bounce-ipc"
+version = "0.1.0"
+dependencies = [
+ "bounce-testkit",
+]
+
+[[package]]
 name = "bounce-licgate"
 version = "0.1.0"
+
+[[package]]
+name = "bounce-shell"
+version = "0.1.0"
+dependencies = [
+ "bounce-ipc",
+ "bounce-testkit",
+]
 
 [[package]]
 name = "bounce-testkit"

@@ -6,6 +6,7 @@
 
 mod args;
 mod json;
+mod serve;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,6 +22,8 @@ USAGE:
   bounce-cli analyze <file> [--json]   loudness, true peak, clipping, fake-lossless/transcode check
   bounce-cli streams <file>       list all streams (audio track picker for video files)
   bounce-cli libs                 codec library versions and licences in use
+  bounce-cli serve [--log F] [--idle-exit MS] [--coalesce MS]
+                                  headless single-instance receiver for Explorer / app batches
 
 JOB OPTIONS (before the first -o):
   --stream N            use the Nth audio stream (0-based)
@@ -69,6 +72,12 @@ fn main() -> ExitCode {
         "analyze" | "analyse" => cmd_analyze(rest),
         "streams" => cmd_streams(rest),
         "libs" => cmd_libs(),
+        "serve" => serve::cmd_serve(rest, None),
+        // How the Explorer menu launches BOUNCE on a cold start.
+        "--batch-list" => match rest.split_first() {
+            Some((list, more)) => serve::cmd_serve(more, Some(list)),
+            None => Err("--batch-list needs a file".into()),
+        },
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(0)

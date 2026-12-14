@@ -1,0 +1,17 @@
+[package]
+name = "bounce-shell"
+description = "BOUNCE Explorer context menu (IExplorerCommand). No FFmpeg, no heavy deps: it runs inside explorer.exe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "bounce_shell"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bounce-ipc = { path = "../../crates/bounce-ipc" }
+
+[dev-dependencies]
+bounce-testkit.workspace = true

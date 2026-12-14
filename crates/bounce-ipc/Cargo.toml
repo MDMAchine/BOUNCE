@@ -1,0 +1,12 @@
+[package]
+name = "bounce-ipc"
+description = "BOUNCE single-instance named-pipe batch IPC (shell menu, CLI and app -> one running queue)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+bounce-testkit.workspace = true

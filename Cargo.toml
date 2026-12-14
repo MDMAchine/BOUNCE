@@ -8,6 +8,8 @@ members = [
     "crates/bounce-core",
     "crates/bounce-cli",
     "crates/bounce-testkit",
+    "crates/bounce-ipc",
+    "shell/win",
 ]
 
 [workspace.package]
@@ -23,6 +25,7 @@ bounce-dsp = { path = "crates/bounce-dsp" }
 bounce-analyze = { path = "crates/bounce-analyze" }
 bounce-core = { path = "crates/bounce-core" }
 bounce-testkit = { path = "crates/bounce-testkit" }
+bounce-ipc = { path = "crates/bounce-ipc" }
 
 [profile.release]
 lto = "thin"

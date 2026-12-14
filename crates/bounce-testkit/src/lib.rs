@@ -14,6 +14,8 @@ pub mod measure;
 pub mod oracle;
 pub mod signal;
 pub mod wav;
+#[cfg(windows)]
+pub mod win;
 
 use std::path::{Path, PathBuf};
 

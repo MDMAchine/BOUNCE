@@ -337,6 +337,16 @@ Each sub-slice is one or more local commits, each green with printed numbers.
   trim (FFmpeg trims only the priming).
 - **Symphonia** (oracle) was not vendored; the oracle is the separate ffmpeg.exe and the Monkey's Audio SDK.
 
+## 7c. As-built deviations in Slice 2
+- **Shell DLL is hand-written COM in Rust** (no `windows` crate, which cargo could not fetch anyway). Two
+  product CLSIDs: `{03C495D2-...}` is the cascading preset menu (sparse package, Win11 top level) and
+  `{0464E4A5-...}` is the flat "Convert with BOUNCE" classic/Win10 verb (HKCU). A third, `{C73CCF1C-...}`,
+  is test-only.
+- **The UI bridge will be `dart:ffi` over a C ABI** instead of `flutter_rust_bridge` (its codegen needs
+  cargo network access and extra crates).
+- The shell tests run their Explorer-side half with **Explorer's own token** (elevated and SAFER-restricted
+  processes ignore HKCU COM classes).
+
 ## 8. Decisions needed from Alex
 1. **GO on stack A** (Rust core + Flutter UI).
 2. **GO on inbound downloads:** rustup + crates, Flutter pub packages, Docker base images, and pinned source tarballs for FFmpeg, LAME, libopus, libogg, libvorbis, libsoxr and the Monkey's Audio SDK. Nothing goes outbound.
