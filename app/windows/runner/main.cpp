@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "flutter_window.h"
+#include "render_guard.h"
 #include "utils.h"
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
@@ -16,6 +17,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+  // Pick hardware D3D11 / WARP / software rendering before any Flutter object exists (RDP and
+  // failed-present fallback; see render_guard.h).
+  ApplyRenderGuard();
 
   flutter::DartProject project(L"data");
 
@@ -31,6 +36,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
+  LogRenderGuardStarted();
 
   ::MSG msg;
   while (::GetMessage(&msg, nullptr, 0, 0)) {

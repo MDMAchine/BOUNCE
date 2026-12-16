@@ -12,6 +12,7 @@ pub mod dsd;
 pub mod fft;
 pub mod measure;
 pub mod oracle;
+pub mod screen;
 pub mod signal;
 pub mod wav;
 #[cfg(windows)]
