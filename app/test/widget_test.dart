@@ -12,6 +12,7 @@ import 'dart:typed_data';
 
 import 'package:bounce/controller.dart';
 import 'package:bounce/engine.dart';
+import 'package:bounce/home.dart' show brandUrl, openUrl;
 import 'package:bounce/main.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -112,6 +113,23 @@ void main() {
     expect(find.text('MP3 320k CBR'), findsOneWidget);
     expect(find.textContaining('pure LGPL'), findsOneWidget);
     expect(find.text('Drop audio or video files here'), findsOneWidget);
+  });
+
+  testWidgets('footer shows "Built by MDMAchine Audio" and opens https://mdmachine.audio', (t) async {
+    final opened = <String>[];
+    final prev = openUrl;
+    openUrl = opened.add;
+    addTearDown(() => openUrl = prev);
+    await pumpApp(t);
+    final link = find.byKey(const Key('brand_link'));
+    expect(link, findsOneWidget);
+    expect(find.text('Built by MDMAchine Audio - mdmachine.audio'), findsOneWidget);
+    expect(brandUrl, 'https://mdmachine.audio');
+    await t.tap(link);
+    await t.pump();
+    // ignore: avoid_print
+    print('brand_link opened: $opened');
+    expect(opened, ['https://mdmachine.audio']);
   });
 
   testWidgets('Explorer drag-and-drop queues the files with the selected preset and converts them', (t) async {
