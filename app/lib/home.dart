@@ -2,6 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -9,6 +11,16 @@ import 'controller.dart';
 import 'engine.dart';
 import 'preset_editor.dart';
 import 'theme.dart';
+
+/// Footer credit. Plain text plus one click target; nothing is fetched or sent.
+const brandUrl = 'https://mdmachine.audio';
+const brandText = 'Built by MDMAchine Audio - mdmachine.audio';
+
+/// Opens a URL in the default browser. No plugins: explorer.exe hands http(s) URLs to the
+/// browser. Swappable so widget tests can check the URL without launching anything.
+void Function(String url) openUrl = (url) {
+  Process.start('explorer.exe', [url]);
+};
 
 /// The runner (windows/runner/flutter_window.cpp) sends Explorer drag-and-drop here.
 const dropChannel = MethodChannel('bounce/drop');
@@ -322,10 +334,47 @@ class _StatusBar extends StatelessWidget {
         const Spacer(),
         Flexible(
           flex: 2,
-          child: Text('BOUNCE ${c.version}  |  no ads, no telemetry  |  mdmachine.audio',
+          child: Text('BOUNCE ${c.version}  |  no ads, no telemetry',
               maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.right, style: const TextStyle(color: Studio.dim, fontSize: 11)),
         ),
+        const SizedBox(width: 12),
+        const _BrandLink(),
       ]),
     );
   }
+}
+
+/// Subtle footer credit: dim text, underlined on hover, opens [brandUrl].
+class _BrandLink extends StatefulWidget {
+  const _BrandLink();
+
+  @override
+  State<_BrandLink> createState() => _BrandLinkState();
+}
+
+class _BrandLinkState extends State<_BrandLink> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+        message: brandUrl,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hover = true),
+          onExit: (_) => setState(() => _hover = false),
+          child: GestureDetector(
+            key: const Key('brand_link'),
+            onTap: () => openUrl(brandUrl),
+            child: Semantics(
+              link: true,
+              child: Text(brandText,
+                  maxLines: 1,
+                  style: TextStyle(
+                      color: _hover ? Studio.accent : Studio.dim,
+                      fontSize: 11,
+                      decoration: _hover ? TextDecoration.underline : TextDecoration.none)),
+            ),
+          ),
+        ),
+      );
 }
