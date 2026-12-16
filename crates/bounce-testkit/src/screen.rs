@@ -101,6 +101,10 @@ mod sys {
         pub fn ReleaseDC(w: isize, dc: isize) -> i32;
         pub fn SetForegroundWindow(w: isize) -> i32;
     }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub fn DwmGetWindowAttribute(w: isize, attr: u32, out: *mut [i32; 4], size: u32) -> i32;
+    }
     #[link(name = "gdi32")]
     extern "system" {
         pub fn CreateCompatibleDC(dc: isize) -> isize;
@@ -166,8 +170,12 @@ pub fn capture_window(hwnd: isize) -> Frame {
     unsafe {
         SetForegroundWindow(hwnd);
         std::thread::sleep(std::time::Duration::from_millis(600));
+        // The visible frame (DWMWA_EXTENDED_FRAME_BOUNDS) excludes the invisible resize borders, which
+        // would otherwise capture a strip of whatever is behind the window.
         let mut r = [0i32; 4];
-        GetWindowRect(hwnd, &mut r);
+        if DwmGetWindowAttribute(hwnd, 9, &mut r, 16) != 0 {
+            GetWindowRect(hwnd, &mut r);
+        }
         let (w, h) = (r[2] - r[0], r[3] - r[1]);
         let sdc = GetDC(0);
         let mdc = CreateCompatibleDC(sdc);
