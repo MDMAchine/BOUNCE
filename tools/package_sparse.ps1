@@ -11,12 +11,20 @@
   tools\package_sparse.ps1 -ExternalDir C:\path\to\BOUNCE            # build only (no cert needed)
   tools\package_sparse.ps1 -ExternalDir C:\path\to\BOUNCE -Sign -Install
   tools\package_sparse.ps1 -Uninstall
+  Release identity + signing (used by toolsuild_installer.ps1):
+  tools\package_sparse.ps1 -ExternalDir X -PackageName MDMAchine.BOUNCE -Publisher 'CN=...' -PfxPath cert.pfx -Sign
 #>
 [CmdletBinding()]
 param(
     [string]$ExternalDir,
     [string]$OutDir = 'C:\MD_FastScratch\bounce_build\package',
     [string]$Version = '0.1.0.0',
+    [string]$PackageName = 'MDMAchine.BOUNCE.Dev',
+    [string]$Publisher = 'CN=MDMAchine BOUNCE Dev',
+    [string]$MsixName = 'BOUNCE.Dev.msix',
+    [string]$PfxPath,                 # release signing: a .pfx (password via $env:BOUNCE_PFX_PASSWORD)
+    [string]$CertThumbprint,          # release signing: a cert in CurrentUser\My (e.g. a token/HSM cert)
+    [string]$TimestampUrl = 'http://timestamp.digicert.com',
     [switch]$Sign,
     [switch]$Install,
     [switch]$Uninstall
@@ -26,7 +34,6 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 $Repo = Split-Path -Parent $PSScriptRoot
 $Kit = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64'
-$PackageName = 'MDMAchine.BOUNCE.Dev'
 
 if ($Uninstall) {
     $p = Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue
@@ -75,7 +82,10 @@ $items = ($exts | ForEach-Object {
     }) -join "`r`n"
 $template = Get-Content (Join-Path $Repo 'packaging\win\AppxManifest.template.xml') -Raw
 if ($template -notmatch [regex]::Escape($clsid)) { throw "manifest template COM class id does not match CLSID_BOUNCE_MENU $clsid" }
-$manifest = $template.Replace('@@EXT_ITEMS@@', $items).Replace('@@VERSION@@', $Version)
+if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw "-Version must be four numeric parts (got '$Version')" }
+if ($PackageName -notmatch '^[A-Za-z0-9.\-]{3,50}$') { throw "invalid -PackageName '$PackageName'" }
+$pubXml = [System.Security.SecurityElement]::Escape($Publisher)
+$manifest = $template.Replace('@@EXT_ITEMS@@', $items).Replace('@@VERSION@@', $Version).Replace('@@NAME@@', $PackageName).Replace('@@PUBLISHER@@', $pubXml)
 
 $stage = Join-Path $OutDir 'stage'
 if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
@@ -85,7 +95,7 @@ New-Logo (Join-Path $stage 'Images\StoreLogo.png') 50
 New-Logo (Join-Path $stage 'Images\Square44x44Logo.png') 44
 New-Logo (Join-Path $stage 'Images\Square150x150Logo.png') 150
 
-$msix = Join-Path $OutDir 'BOUNCE.Dev.msix'
+$msix = Join-Path $OutDir $MsixName
 # /nv: a sparse package deliberately omits the files its manifest names (they live in ExternalDir), so
 # only semantic file-presence validation is skipped; the manifest is still schema-validated.
 & "$Kit\makeappx.exe" pack /d $stage /p $msix /nv /o | Out-Host
@@ -93,13 +103,26 @@ if ($LASTEXITCODE -ne 0) { throw "makeappx failed ($LASTEXITCODE)" }
 "package: $msix ($((Get-Item $msix).Length) bytes, $($exts.Count) file types, CLSID $clsid)"
 
 if ($Sign) {
-    $subject = 'CN=MDMAchine BOUNCE Dev'
-    $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } |
-        Sort-Object NotAfter -Descending | Select-Object -First 1
-    if (-not $cert) { throw 'no BOUNCE dev signing cert: Alex runs tools\dev_cert_setup.ps1 -Install (elevated) first' }
-    & "$Kit\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint /s My $msix | Out-Host
+    if ($PfxPath) {
+        # Release: the .pfx subject must equal the manifest Publisher or Add-AppxPackage rejects the package.
+        $pw = $env:BOUNCE_PFX_PASSWORD
+        $pfx = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (Resolve-Path $PfxPath).Path, $pw
+        if ($pfx.Subject -ne $Publisher) { throw "pfx subject '$($pfx.Subject)' != manifest Publisher '$Publisher'" }
+        $args_ = @('sign', '/fd', 'SHA256', '/f', (Resolve-Path $PfxPath).Path)
+        if ($pw) { $args_ += @('/p', $pw) }
+    } else {
+        $cert = if ($CertThumbprint) { Get-Item "Cert:\CurrentUser\My\$CertThumbprint" -ErrorAction SilentlyContinue }
+                else { Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $Publisher -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } |
+                       Sort-Object NotAfter -Descending | Select-Object -First 1 }
+        if (-not $cert) { throw "no signing cert for '$Publisher' (dev: Alex runs tools\dev_cert_setup.ps1 -Install, elevated, first)" }
+        if ($cert.Subject -ne $Publisher) { throw "cert subject '$($cert.Subject)' != manifest Publisher '$Publisher'" }
+        $args_ = @('sign', '/fd', 'SHA256', '/sha1', $cert.Thumbprint, '/s', 'My')
+    }
+    # Timestamp release signatures so the package stays installable after the cert expires (dev: skipped).
+    if ($Publisher -ne 'CN=MDMAchine BOUNCE Dev' -and $TimestampUrl) { $args_ += @('/tr', $TimestampUrl, '/td', 'SHA256') }
+    & "$Kit\signtool.exe" @args_ $msix | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
-    "signed with $($cert.Thumbprint)"
+    "signed for $Publisher"
 }
 
 if ($Install) {
