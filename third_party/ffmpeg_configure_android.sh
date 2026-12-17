@@ -36,12 +36,14 @@ ffmpeg)
   # search dirs and PATH stays empty, so only the Android prefix's .pc files are ever seen.
   export PKG_CONFIG_LIBDIR="$(cygpath -u "$BA_PREFIX/lib/pkgconfig")"
   export PKG_CONFIG_PATH=""
+  # The codec libs are static .a files, so ask pkg-config for --static: vorbis.pc only lists ogg under
+  # Requires.private, and without it lld misses oggpack_* and configure reports "vorbis not found".
   "$BA_SRC/configure" \
     --prefix="$BA_PREFIX" \
     --enable-cross-compile --target-os=android --arch=aarch64 --cpu=armv8-a \
     --cc="$TCW/aarch64-cc" --cxx="$TCW/aarch64-cxx" --ld="$TCW/aarch64-cc" --host-cc="$TCW/host-cc" --host-ld="$TCW/host-cc" \
     --ar="$BA_TC/llvm-ar.exe" --nm="$BA_TC/llvm-nm.exe" --ranlib="$BA_TC/llvm-ranlib.exe" \
-    --strip="$BA_TC/llvm-strip.exe" --pkg-config=pkg-config \
+    --strip="$BA_TC/llvm-strip.exe" --pkg-config=pkg-config --pkg-config-flags=--static \
     --extra-cflags="--target=$TARGET -fPIC -I$BA_PREFIX/include" \
     --extra-ldflags="--target=$TARGET -L$BA_PREFIX/lib" \
     --extra-libs="-lm" \
