@@ -63,7 +63,7 @@ fn hard_kill_never_damages_source_or_leaves_partial_target() {
     // Guard: the spawned CLI must load BOUNCE's own LGPL libav.
     let libs = cli().arg("libs").output().unwrap();
     let libs_txt = String::from_utf8_lossy(&libs.stdout);
-    assert!(libs_txt.contains("licence check: pure LGPL-2.1+"), "CLI loaded a foreign libav:\n{libs_txt}");
+    assert!(libs_txt.contains("license check: pure LGPL-2.1+"), "CLI loaded a foreign libav:\n{libs_txt}");
     let (wav_path, flac_path) = make_source(&dir);
 
     // B) new target, killed mid-run

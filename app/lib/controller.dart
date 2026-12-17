@@ -57,7 +57,7 @@ class QueueController extends ChangeNotifier {
     final v = engine.call({'op': 'version'});
     licence = (v['licence_warnings'] as List).isEmpty
         ? 'codecs: FFmpeg ${v['avcodec']} (${v['avcodec_license']}): pure LGPL'
-        : 'licence warning: ${(v['licence_warnings'] as List).join('; ')}';
+        : 'license warning: ${(v['licence_warnings'] as List).join('; ')}';
     version = v['bounce'] as String;
     poll(force: true);
   }

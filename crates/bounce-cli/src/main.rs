@@ -21,7 +21,7 @@ USAGE:
   bounce-cli info <file>          stream and codec details
   bounce-cli analyze <file> [--json]   loudness, true peak, clipping, fake-lossless/transcode check
   bounce-cli streams <file>       list all streams (audio track picker for video files)
-  bounce-cli libs                 codec library versions and licences in use
+  bounce-cli libs                 codec library versions and licenses in use
   bounce-cli serve [--log F] [--idle-exit MS] [--coalesce MS]
                                   headless single-instance receiver for Explorer / app batches
                                   (--run converts them through the queue; --journal F resumes)
@@ -36,7 +36,7 @@ JOB OPTIONS (before the first -o):
   --fail-existing       treat an existing output as an error
   --verify exact|length|off   post-write verification (default exact)
   --json                machine-readable report on stdout
-  --lufs X              2-pass BS.1770-4 normalisation to X LUFS (e.g. -14 Spotify, -16 Apple, -23 EBU)
+  --lufs X              2-pass BS.1770-4 normalization to X LUFS (e.g. -14 Spotify, -16 Apple, -23 EBU)
   --tp Y                true-peak ceiling in dBTP (default -1.0)
   --limit               hit the target with the true-peak limiter instead of capping the gain
   --replaygain / --no-replaygain   write ReplayGain 2.0 (or Opus R128) tags (default on with --lufs)
@@ -302,7 +302,7 @@ fn cmd_libs() -> Result<u8, String> {
     }
     let w = bounce_codec::runtime_licence_warnings();
     if w.is_empty() {
-        println!("licence check: pure LGPL-2.1+ (OK to redistribute)");
+        println!("license check: pure LGPL-2.1+ (OK to redistribute)");
     } else {
         for x in w {
             println!("WARNING: {x}");

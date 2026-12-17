@@ -144,7 +144,7 @@ fn menu_text(store: &PresetStore) -> String {
     for p in store.all().iter().filter(|p| p.id != ANALYZE) {
         s.push_str(&format!("preset:{}\tConvert: {}\n", p.id, p.name.replace(['\t', '\n', '\r'], " ")));
     }
-    s.push_str("analyze\tAnalyse loudness and quality\n");
+    s.push_str("analyze\tAnalyze loudness and quality\n");
     s
 }
 
