@@ -70,7 +70,7 @@ function Get-Source([string]$lib) {
   if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }          # our own scratch subfolder only
   New-Item -ItemType Directory -Force $dest | Out-Null
   if ($name -like '*.zip') { Expand-Archive $file -DestinationPath $dest -Force }
-  else { & "$env:SystemRootSystem32	ar.exe" -xf $file -C $dest --strip-components=1; if ($LASTEXITCODE) { throw "tar failed on $name" } }
+  else { & "$env:SystemRoot\System32\tar.exe" -xf $file -C $dest --strip-components=1; if ($LASTEXITCODE) { throw "tar failed on $name" } }
   return $dest
 }
 

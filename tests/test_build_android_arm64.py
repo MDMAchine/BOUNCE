@@ -51,6 +51,14 @@ class BuildAndroidArm64(unittest.TestCase):
         self.assertIn("prefix_android_arm64", self.ps1)
         self.assertIn("libavcodec.so", self.ps1)
 
+    def test_tar_path_backslashes_intact(self):
+        # Line 73 once lost its backslashes: "\t" in "\tar.exe" became a TAB and "\System32" vanished,
+        # so Windows bsdtar was never found and every .tar.* source failed to extract.
+        self.assertTrue(r'& "$env:SystemRoot\System32\tar.exe" -xf' in self.ps1, "tar.exe path lost its backslashes")
+        for name, text in (("ps1", self.ps1), ("sh", self.sh)):
+            bad = [i + 1 for i, ln in enumerate(text.splitlines()) if re.search(r"[\x00-\x08\x09\x0b\x0c\x0e-\x1f]", ln)]
+            self.assertEqual(bad, [], f"{name}: control char (e.g. TAB from a lost backslash) on lines {bad}")
+
 
 if __name__ == "__main__":
     unittest.main()
