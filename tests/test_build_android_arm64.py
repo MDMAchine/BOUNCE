@@ -60,5 +60,50 @@ class BuildAndroidArm64(unittest.TestCase):
             self.assertEqual(bad, [], f"{name}: control char (e.g. TAB from a lost backslash) on lines {bad}")
 
 
+MSYS_BASH = Path("C:/MD_FastScratch/bounce_build/msys64/usr/bin/bash.exe")
+ANDROID_PREFIX = "C:/MD_FastScratch/bounce_build/prefix_android_arm64"
+
+
+def _pkgconfig_lines(sh):
+    """The script's own PKG_CONFIG_* assignment lines (the ffmpeg case), in order."""
+    return [ln.strip() for ln in sh.splitlines() if re.search(r"\bPKG_CONFIG_(LIBDIR|PATH|SYSROOT_DIR)=", ln)]
+
+
+class AndroidPkgConfigIsolation(unittest.TestCase):
+    """Card bounce-android-ffmpeg-opus-configure-1217: FFmpeg configure stopped at
+    'opus not found using pkg-config' although opus.pc was in the Android prefix. MSYS2 pkg-config splits
+    PKG_CONFIG_LIBDIR on ':', so 'C:/...' became 'C' + '/MD_FastScratch/...' (a non-existent MSYS path).
+    The prefix must be handed over as a POSIX path, PKG_CONFIG_LIBDIR must be the only search dir, and
+    PKG_CONFIG_PATH must be empty so no host MSYS2/Windows .pc can leak into the Android link."""
+
+    def setUp(self):
+        self.sh = SH.read_text(encoding="utf-8")
+        self.lines = _pkgconfig_lines(self.sh)
+
+    def test_libdir_is_posix_android_prefix_only(self):
+        libdir = [ln for ln in self.lines if "PKG_CONFIG_LIBDIR=" in ln]
+        self.assertEqual(len(libdir), 1, f"want exactly one PKG_CONFIG_LIBDIR line, got {libdir}")
+        val = libdir[0].split("PKG_CONFIG_LIBDIR=", 1)[1]
+        self.assertIn("cygpath -u", val, f"PKG_CONFIG_LIBDIR must be converted to a POSIX path: {val}")
+        self.assertIn("$BA_PREFIX/lib/pkgconfig", val, f"PKG_CONFIG_LIBDIR must point at the Android prefix: {val}")
+        self.assertNotRegex(val, r"[:;]\s*\$|/usr|/mingw|ucrt64|clang64", f"PKG_CONFIG_LIBDIR has a second dir: {val}")
+        path = [ln for ln in self.lines if re.search(r"\bPKG_CONFIG_PATH=", ln)]
+        self.assertEqual(path, ['export PKG_CONFIG_PATH=""'], f"PKG_CONFIG_PATH must be empty: {path}")
+
+    @unittest.skipUnless(MSYS_BASH.is_file() and Path(ANDROID_PREFIX, "lib/pkgconfig/opus.pc").is_file(),
+                         "needs the scratch MSYS2 and a cross-compiled Android prefix")
+    def test_live_msys_pkgconfig_finds_android_opus(self):
+        import subprocess
+        snippet = "set -e; BA_PREFIX=%s; %s; pkg-config --modversion opus; pkg-config --variable=libdir opus" % (
+            ANDROID_PREFIX, "; ".join(self.lines))
+        r = subprocess.run([str(MSYS_BASH), "-lc", snippet], capture_output=True, text=True,
+                           env={**__import__("os").environ, "MSYSTEM": "MSYS", "CHERE_INVOKING": "1"})
+        print(f"\n[live pkg-config] rc={r.returncode} out={r.stdout.split()} err={r.stderr.strip()[-120:]!r}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ver, libdir = r.stdout.split()
+        self.assertEqual(ver, "1.6.1")
+        self.assertEqual(libdir.lower(), (ANDROID_PREFIX + "/lib").lower())
+
+
 if __name__ == "__main__":
     unittest.main()
