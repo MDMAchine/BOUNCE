@@ -4,3 +4,4 @@
 /app/build/
 /app/.dart_tool/
 *.part
+/app/android/app/src/main/jniLibs/

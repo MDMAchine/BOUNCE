@@ -8,6 +8,7 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 
+import 'android_shell.dart';
 import 'controller.dart';
 import 'engine.dart';
 import 'home.dart';
@@ -41,6 +42,11 @@ Future<void> main(List<String> args) async {
 
 Future<void> _main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isAndroid) {
+    // Android: the UI only talks to BounceService over a MethodChannel (SPEC.md:53).
+    runApp(const AndroidShellApp());
+    return;
+  }
   FlutterError.onError = (d) {
     blog('flutter error: ${d.exceptionAsString()}\n${d.stack}');
     FlutterError.presentError(d);
