@@ -105,5 +105,41 @@ class AndroidPkgConfigIsolation(unittest.TestCase):
         self.assertEqual(libdir.lower(), (ANDROID_PREFIX + "/lib").lower())
 
 
+def _pkg_config_flags(sh: str) -> str:
+    """Value of the script's --pkg-config-flags= option ('' when absent), as FFmpeg configure would get it."""
+    m = re.search(r"--pkg-config-flags=(\"[^\"]*\"|'[^']*'|\S+)", sh)
+    return m.group(1).strip("\"'") if m else ""
+
+
+class StaticPkgConfigLinkTest(unittest.TestCase):
+    """vorbis.pc carries 'Requires.private: ogg'. We link the static libvorbis.a, so FFmpeg configure must ask
+    pkg-config with --static; without it the link line drops -logg and lld fails on oggpack_* (the
+    'vorbis not found' configure stop after 0cbf244)."""
+
+    def setUp(self):
+        self.sh = SH.read_text(encoding="utf-8")
+
+    def test_configure_asks_pkgconfig_for_static_libs(self):
+        flags = _pkg_config_flags(self.sh)
+        print(f"\n[pkg-config-flags] {flags!r}")
+        self.assertIn("--static", flags.split(), "configure must get --pkg-config-flags=--static")
+
+    @unittest.skipUnless(MSYS_BASH.is_file() and Path(ANDROID_PREFIX, "lib/pkgconfig/vorbis.pc").is_file(),
+                         "needs the scratch MSYS2 and a cross-compiled Android prefix")
+    def test_live_vorbis_link_line_pulls_ogg(self):
+        import subprocess
+        lines = _pkgconfig_lines(self.sh)
+        flags = _pkg_config_flags(self.sh)
+        snippet = "set -e; BA_PREFIX=%s; %s; pkg-config %s --libs vorbis vorbisenc" % (
+            ANDROID_PREFIX, "; ".join(lines), flags)
+        r = subprocess.run([str(MSYS_BASH), "-lc", snippet], capture_output=True, text=True,
+                           env={**__import__("os").environ, "MSYSTEM": "MSYS", "CHERE_INVOKING": "1"})
+        libs = r.stdout.split()
+        print(f"\n[live vorbis libs] flags={flags!r} rc={r.returncode} libs={libs} ogg={'-logg' in libs}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-lvorbis", libs)
+        self.assertIn("-logg", libs, "static vorbis link line is missing -logg (oggpack_* unresolved)")
+
+
 if __name__ == "__main__":
     unittest.main()
