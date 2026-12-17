@@ -201,8 +201,8 @@ fn real_app_screenshots_queue_progress_and_preset_editor() {
     close(app, hwnd);
 
     for (name, caption, frame) in [
-        ("01_explorer_batch_queue", "Explorer batch queued: 6 files normalised to -14 LUFS / -1 dBTP plus a second Explorer action (6 files to MP3 V0)", queue),
-        ("02_conversion_progress", "Multi-file conversion in flight: LUFS normalisation and MP3 encodes running in parallel", progress),
+        ("01_explorer_batch_queue", "Explorer batch queued: 6 files normalized to -14 LUFS / -1 dBTP plus a second Explorer action (6 files to MP3 V0)", queue),
+        ("02_conversion_progress", "Multi-file conversion in flight: LUFS normalization and MP3 encodes running in parallel", progress),
         ("03_custom_preset", "Custom preset editor opened from New preset, name typed", editor),
     ] {
         let stats = frame.stats(40);

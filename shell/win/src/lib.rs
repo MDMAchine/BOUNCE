@@ -40,8 +40,8 @@ pub fn default_menu() -> Vec<MenuEntry> {
         ("preset:flac", "Convert to FLAC (lossless)"),
         ("preset:mp3-320", "Convert to MP3 320k"),
         ("preset:aac-256", "Convert to AAC 256k (M4A)"),
-        ("preset:norm-14", "Normalise to -14 LUFS (FLAC)"),
-        ("analyze", "Analyse loudness and quality"),
+        ("preset:norm-14", "Normalize to -14 LUFS (FLAC)"),
+        ("analyze", "Analyze loudness and quality"),
     ]
     .iter()
     .map(|(v, t)| MenuEntry { verb: v.to_string(), title: t.to_string() })

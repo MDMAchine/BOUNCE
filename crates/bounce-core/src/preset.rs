@@ -336,8 +336,8 @@ pub fn builtin() -> Vec<Preset> {
             t.bits = Some(Bits::I16);
             t.sample_rate = Some(44_100);
         })], None),
-        mk("norm-14", "Normalise -14 LUFS / -1 dBTP (FLAC)", vec![with(Format::Flac, &|t| t.suffix = " (-14 LUFS)".into())], Some(Loudness::target(-14.0, -1.0))),
-        mk(ANALYZE, "Analyse loudness and quality", vec![], None),
+        mk("norm-14", "Normalize -14 LUFS / -1 dBTP (FLAC)", vec![with(Format::Flac, &|t| t.suffix = " (-14 LUFS)".into())], Some(Loudness::target(-14.0, -1.0))),
+        mk(ANALYZE, "Analyze loudness and quality", vec![], None),
     ]
 }
 
