@@ -11,9 +11,15 @@ name = "bounce_core_ffi"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-bounce-core.workspace = true
-bounce-codec.workspace = true
-bounce-ipc.workspace = true
+bounce-core = { workspace = true, optional = true }
+bounce-codec = { workspace = true, optional = true }
+bounce-ipc = { workspace = true, optional = true }
+
+[features]
+# The real engine (FFmpeg through bounce-codec). The Android shell builds with
+# --no-default-features until the FFmpeg cross-build lands: only the JNI stub is exported.
+default = ["engine"]
+engine = ["dep:bounce-core", "dep:bounce-codec", "dep:bounce-ipc"]
 
 [dev-dependencies]
 bounce-testkit.workspace = true
