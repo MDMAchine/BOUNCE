@@ -31,8 +31,11 @@ ffmpeg)
   DECODERS=pcm_s8,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,flac,alac,wavpack,ape,mp3float,mp2float,aac,aac_latm,opus,vorbis,ac3,eac3,dca,truehd,mlp,wmav1,wmav2,wmapro,wmalossless,tta
   ENCODERS=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,flac,alac,wavpack,ac3,aac,libmp3lame,libopus,libvorbis
   PARSERS=aac,ac3,flac,mpegaudio,opus,vorbis,dca,mlp,av1
-  export PKG_CONFIG_LIBDIR="$BA_PREFIX/lib/pkgconfig"
-  export PKG_CONFIG_PATH="$BA_PREFIX/lib/pkgconfig"
+  # MSYS2 pkg-config splits these on ':', so a mixed 'C:/...' path becomes 'C' + '/MD_FastScratch/...' and
+  # finds nothing ("opus not found using pkg-config"). Hand it a POSIX path; LIBDIR replaces the host default
+  # search dirs and PATH stays empty, so only the Android prefix's .pc files are ever seen.
+  export PKG_CONFIG_LIBDIR="$(cygpath -u "$BA_PREFIX/lib/pkgconfig")"
+  export PKG_CONFIG_PATH=""
   "$BA_SRC/configure" \
     --prefix="$BA_PREFIX" \
     --enable-cross-compile --target-os=android --arch=aarch64 --cpu=armv8-a \
