@@ -75,6 +75,11 @@ pub fn load_report(dir: &Path) -> Result<Report, String> {
     let avutil = find("avutil")?;
     let avcodec = find("avcodec")?;
     let avformat = find("avformat")?;
+    // Cross-compiled ELF libs (e.g. Android aarch64 .so built on Windows) cannot be loaded here,
+    // so read the same strings statically from the file bytes.
+    if is_elf(&avutil)? {
+        return load_report_static(&avutil, &avcodec, &avformat);
+    }
     let lu = dl::Lib::open(&avutil)?;
     let lc = dl::Lib::open(&avcodec)?;
     let lf = dl::Lib::open(&avformat)?;
@@ -83,6 +88,55 @@ pub fn load_report(dir: &Path) -> Result<Report, String> {
         avcodec_license: lc.call_str("avcodec_license")?,
         avformat_license: lf.call_str("avformat_license")?,
         configuration: lc.call_str("avcodec_configuration")?,
+    })
+}
+
+fn is_elf(p: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(f.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF")
+}
+
+/// NUL-terminated string starting at `at` (lossy UTF-8).
+fn c_str_at(bytes: &[u8], at: usize) -> String {
+    let end = bytes[at..].iter().position(|&b| b == 0).map_or(bytes.len(), |n| at + n);
+    String::from_utf8_lossy(&bytes[at..end]).into_owned()
+}
+
+/// FFmpeg's `avX_license()` returns a pointer into the literal "libavX license: <licence>",
+/// so the licence follows that prefix in the file bytes.
+fn static_license(bytes: &[u8], lib: &str, file: &Path) -> Result<String, String> {
+    let prefix = format!("lib{lib} license: ");
+    let pat = prefix.as_bytes();
+    bytes
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .map(|i| c_str_at(bytes, i + pat.len()))
+        .ok_or_else(|| format!("{}: no '{prefix}' string (not an FFmpeg {lib} build?)", file.display()))
+}
+
+/// `avcodec_configuration()` returns the bare configure line, which has no marker of its own; take
+/// the longest printable run (like `strings`) that starts with "--". Empty = configured with no switches.
+fn static_configuration(bytes: &[u8]) -> String {
+    let mut best = String::new();
+    for s in bytes.split(|b| !(0x20..0x7f).contains(b)) {
+        if s.starts_with(b"--") && s.len() > best.len() {
+            best = String::from_utf8_lossy(s).into_owned();
+        }
+    }
+    best
+}
+
+/// Static variant of [`load_report`] for libs the host cannot load (cross-compiled ELF .so).
+pub fn load_report_static(avutil: &Path, avcodec: &Path, avformat: &Path) -> Result<Report, String> {
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (bu, bc, bf) = (read(avutil)?, read(avcodec)?, read(avformat)?);
+    Ok(Report {
+        avutil_license: static_license(&bu, "avutil", avutil)?,
+        avcodec_license: static_license(&bc, "avcodec", avcodec)?,
+        avformat_license: static_license(&bf, "avformat", avformat)?,
+        configuration: static_configuration(&bc),
     })
 }
 
