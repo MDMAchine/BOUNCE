@@ -19,6 +19,11 @@
 //   BOUNCE_RENDER_LOG=<path>                      append one JSON line with the decision
 //   BOUNCE_TEST_REMOTE_SESSION=1                  test seam: behave as if SM_REMOTESESSION != 0
 //   BOUNCE_TEST_D3D_FAIL=hardware|all             test seam: make the hardware (or every) probe fail
+//   BOUNCE_TEST_ADAPTER=software                  test seam: behave as if the only DXGI adapter is the
+//                                                 Microsoft Basic Render Driver (VM, no GPU driver)
+//
+// Software-only adapter: when DXGI lists no hardware adapter, auto mode forces ANGLE onto WARP
+// directly instead of letting the engine walk its hardware feature-level attempts first.
 
 #ifndef RUNNER_RENDER_GUARD_H_
 #define RUNNER_RENDER_GUARD_H_
@@ -30,6 +35,7 @@ enum class RenderMode { kHardware, kWarp, kSoftware };
 struct RenderInputs {
   std::string override_mode;  // "", "auto", "hardware", "warp", "software"
   bool remote_session = false;
+  bool software_adapter = false;  // DXGI lists only software adapters (Basic Render Driver)
   bool hardware_ok = true;  // hardware D3D11 device + swap chain + Present succeeded
   bool warp_ok = true;      // WARP D3D11 device + swap chain + Present succeeded
 };
