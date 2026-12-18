@@ -8,6 +8,8 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
+#pragma comment(lib, "dxgi.lib")
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -164,6 +166,27 @@ std::string ProbeD3D11(D3D_DRIVER_TYPE type) {
   return result;
 }
 
+// True when DXGI lists at least one adapter and every one is a software adapter (the WARP-backed
+// Microsoft Basic Render Driver, VEN_1414 DEV_008C, or any adapter flagged DXGI_ADAPTER_FLAG_SOFTWARE).
+bool OnlySoftwareAdapters() {
+  IDXGIFactory1* factory = nullptr;
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return false;
+  int total = 0;
+  int hardware = 0;
+  IDXGIAdapter1* adapter = nullptr;
+  for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+    DXGI_ADAPTER_DESC1 desc = {};
+    if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+      ++total;
+      const bool basic_render = desc.VendorId == 0x1414 && desc.DeviceId == 0x8c;
+      if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && !basic_render) ++hardware;
+    }
+    adapter->Release();
+  }
+  factory->Release();
+  return total > 0 && hardware == 0;
+}
+
 void AppendLog(const std::string& line) {
   std::string path = Env("BOUNCE_RENDER_LOG");
   if (path.empty()) return;
@@ -198,6 +221,10 @@ RenderDecision ChooseRenderMode(const RenderInputs& in) {
     if (in.warp_ok) return {RenderMode::kWarp, "remote_session"};
     return {RenderMode::kSoftware, "remote_session_warp_failed"};
   }
+  if (in.software_adapter) {
+    if (in.warp_ok) return {RenderMode::kWarp, "software_adapter"};
+    return {RenderMode::kSoftware, "software_adapter_warp_failed"};
+  }
   if (!in.hardware_ok) {
     if (in.warp_ok) return {RenderMode::kWarp, "hardware_present_failed"};
     return {RenderMode::kSoftware, "hardware_and_warp_failed"};
@@ -212,18 +239,20 @@ RenderDecision ApplyRenderGuard() {
   const bool system_remote = GetSystemMetrics(SM_REMOTESESSION) != 0;
   in.remote_session = system_remote || test_remote;
   const std::string test_fail = Lower(Env("BOUNCE_TEST_D3D_FAIL"));
+  const bool test_sw_adapter = Lower(Env("BOUNCE_TEST_ADAPTER")) == "software";
+  in.software_adapter = test_sw_adapter || OnlySoftwareAdapters();
   // Anything but the three explicit modes (including typos) means auto.
   const bool is_auto = in.override_mode != "hardware" && in.override_mode != "warp" &&
                        in.override_mode != "software";
 
   std::string hw_probe = "skipped";
   std::string warp_probe = "skipped";
-  if (is_auto && !in.remote_session) {
+  if (is_auto && !in.remote_session && !in.software_adapter) {
     hw_probe = (test_fail == "hardware" || test_fail == "all") ? "fail:test_seam"
                                                                 : ProbeD3D11(D3D_DRIVER_TYPE_HARDWARE);
     in.hardware_ok = hw_probe == "ok";
   }
-  if ((is_auto && (in.remote_session || !in.hardware_ok)) || in.override_mode == "warp") {
+  if ((is_auto && (in.remote_session || in.software_adapter || !in.hardware_ok)) || in.override_mode == "warp") {
     warp_probe = test_fail == "all" ? "fail:test_seam" : ProbeD3D11(D3D_DRIVER_TYPE_WARP);
     in.warp_ok = warp_probe == "ok";
   }
@@ -237,10 +266,11 @@ RenderDecision ApplyRenderGuard() {
   snprintf(line, sizeof(line),
            "{\"event\":\"decision\",\"pid\":%lu,\"mode\":\"%s\",\"reason\":\"%s\","
            "\"override\":\"%s\",\"remote_session\":%s,\"remote_source\":\"%s\","
-           "\"hardware_probe\":\"%s\",\"warp_probe\":\"%s\",\"hook\":\"%s\"}",
+           "\"adapter\":\"%s\",\"hardware_probe\":\"%s\",\"warp_probe\":\"%s\",\"hook\":\"%s\"}",
            GetCurrentProcessId(), RenderModeName(d.mode), d.reason.c_str(),
            is_auto ? "auto" : in.override_mode.c_str(), in.remote_session ? "true" : "false",
-           system_remote ? "system" : (test_remote ? "test_seam" : "none"), hw_probe.c_str(),
+           system_remote ? "system" : (test_remote ? "test_seam" : "none"),
+           in.software_adapter ? "software_only" : "hardware", hw_probe.c_str(),
            warp_probe.c_str(), hook);
   AppendLog(line);
   return d;
