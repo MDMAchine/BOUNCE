@@ -60,6 +60,8 @@ struct RuntimeSpec {
 }
 
 const SOXR_FLOAT64_S: c_int = 5;
+/// Largest frame count passed to one soxr_process call.
+const MAX_CALL_FRAMES: usize = c_int::MAX as usize;
 const SOXR_32_BITQ: c_ulong = 7;
 const SOXR_LINEAR_PHASE: c_ulong = 0x00;
 const SOXR_INTERMEDIATE_PHASE: c_ulong = 0x10;
@@ -164,11 +166,13 @@ impl Resampler {
             }
             let mut idone = 0usize;
             let mut odone = 0usize;
-            let room = cap - produced;
+            let room = (cap - produced).min(MAX_CALL_FRAMES);
+            // feed at most c_int::MAX frames per soxr call (safe chunking for huge buffers)
+            let ilen = (frames - consumed).min(MAX_CALL_FRAMES);
             let ins: Vec<*const f64> = self.in_ptrs.iter().map(|p| unsafe { p.add(consumed) }).collect();
             let outs: Vec<*mut f64> = self.out_ptrs.iter().map(|p| unsafe { p.add(produced) }).collect();
             let e = unsafe {
-                soxr_process(self.h, ins.as_ptr() as *const c_void, frames - consumed, &mut idone, outs.as_ptr() as *const c_void, room, &mut odone)
+                soxr_process(self.h, ins.as_ptr() as *const c_void, ilen, &mut idone, outs.as_ptr() as *const c_void, room, &mut odone)
             };
             if let Some(e) = soxr_err(e) {
                 return Err(format!("soxr_process: {e}"));
@@ -184,14 +188,16 @@ impl Resampler {
             }
         }
         self.in_total += consumed as u64;
-        // Never run ahead of the exact-length budget (only matters at the very end).
-        let allowed = self.expected_total().saturating_sub(self.out_total) as usize;
-        let n = produced.min(allowed);
-        self.out_total += n as u64;
-        Ok(n)
+        // Emit every frame soxr produced. Clamping here to the running round(in * ratio) budget
+        // dropped samples mid-stream (phase click, RC-INF-05); the exact-length trim/pad happens
+        // once, in flush().
+        self.out_total += produced as u64;
+        Ok(produced)
     }
 
-    /// Drains the filter tail. Total output across process()+flush() == round(in * out_rate / in_rate).
+    /// Drains the filter tail and applies the one exact-length trim/pad: total output across
+    /// process()+flush() == round(in * out_rate / in_rate). (If process() ever ran past that total,
+    /// those frames are already emitted and flush() returns 0.)
     pub fn flush(&mut self, out: &mut Vec<Vec<f64>>) -> Result<usize, String> {
         let want = self.expected_total().saturating_sub(self.out_total) as usize;
         self.ensure_out(out, want + 1024);

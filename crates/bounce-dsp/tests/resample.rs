@@ -98,3 +98,63 @@ fn minimum_phase_has_no_pre_ringing() {
     // least 40 dB under linear phase.
     assert!(pm < -80.0 && pm < pl - 40.0, "minimum phase pre-echo {pm:.1} dB (linear {pl:.1} dB)");
 }
+
+// RC-INF-05 teeth: streaming in small prime chunks must give the same samples as one big call.
+// process() used to clamp each chunk to the running round(in * ratio) budget, which drops
+// samples mid-stream (a phase jump / click) whenever soxr runs ahead of that budget.
+fn feed(r: &mut Resampler, x: &[f64], chunk: usize) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut tmp = vec![Vec::new()];
+    let mut i = 0;
+    while i < x.len() {
+        let n = chunk.min(x.len() - i);
+        let got = r.process(&[&x[i..i + n]], n, &mut tmp).unwrap();
+        out.extend_from_slice(&tmp[0][..got]);
+        i += n;
+    }
+    let got = r.flush(&mut tmp).unwrap();
+    out.extend_from_slice(&tmp[0][..got]);
+    out
+}
+
+#[test]
+fn prime_chunks_match_single_shot_96k_to_44k1() {
+    let (fi, fo) = (96000u32, 44100u32);
+    let n = 96_000 * 2 + 17;
+    // deterministic broadband signal: a few sines plus LCG noise
+    let mut s = 0x1234_5678u64;
+    let x: Vec<f64> = (0..n)
+        .map(|i| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let nz = ((s >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.1;
+            let t = i as f64 / fi as f64;
+            0.3 * (2.0 * std::f64::consts::PI * 997.0 * t).sin() + 0.2 * (2.0 * std::f64::consts::PI * 15_013.0 * t).sin() + nz
+        })
+        .collect();
+    let want_len = ((n as u128 * fo as u128 + fi as u128 / 2) / fi as u128) as usize;
+    let mut fails = Vec::new();
+    for phase in [Phase::Minimum, Phase::Linear] {
+        let mut one = Resampler::new(fi, fo, 1, phase).unwrap();
+        let reference = feed(&mut one, &x, n);
+        let mut st = Resampler::new(fi, fo, 1, phase).unwrap();
+        let chunked = feed(&mut st, &x, 509);
+        let m = reference.len().min(chunked.len());
+        let (mut worst, mut at) = (0.0f64, 0usize);
+        for i in 0..m {
+            let d = (reference[i] - chunked[i]).abs();
+            if d > worst {
+                worst = d;
+                at = i;
+            }
+        }
+        println!(
+            "{phase:?}: single-shot len {} chunked(509) len {} want {want_len}; max_abs_diff {worst:.3e} at frame {at}",
+            reference.len(),
+            chunked.len()
+        );
+        if reference.len() != want_len || chunked.len() != want_len || worst >= 1e-6 {
+            fails.push(format!("{phase:?}"));
+        }
+    }
+    assert!(fails.is_empty(), "chunked output differs from single-shot for {fails:?}");
+}
