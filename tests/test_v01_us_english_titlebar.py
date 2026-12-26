@@ -5,6 +5,7 @@ Run: uv run --with pillow --with pytest pytest tests/test_v01_us_english_titleba
 """
 import json
 import re
+import sys
 from pathlib import Path
 
 from PIL import Image
@@ -32,11 +33,23 @@ STRING_LIT = re.compile(r"\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'")
 UK_SHOWN = re.compile(UK.pattern + r"|\blicence\b", re.I)
 
 
+def _strip_line_comment(line):
+    """Cut a trailing // comment, but only a // that sits outside every string literal: a URL such as
+    'https://mdmachine.audio' is text, not a comment start."""
+    spans = [m.span() for m in STRING_LIT.finditer(line)]
+    pos = line.find("//")
+    while pos != -1:
+        if not any(s <= pos < e for s, e in spans):
+            return line[:pos]
+        pos = line.find("//", pos + 2)
+    return line
+
+
 def _uk_hits():
     hits = []
     for rel in UI_FILES:
         for n, line in enumerate((ROOT / rel).read_text(encoding="utf-8").splitlines(), 1):
-            code = line.split("//")[0] if not line.lstrip().startswith(("\"", "'")) else line
+            code = _strip_line_comment(line)
             for m in STRING_LIT.finditer(code):
                 lit = m.group(0)
                 if code[max(0, m.start() - 4):m.start()] == "Key(":
@@ -90,3 +103,27 @@ def test_manifest_sizes_match_pngs():
     for shot in json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))["shots"]:
         size = Image.open(SHOTS / shot["file"]).size
         assert size == (shot["width"], shot["height"]), (shot["file"], size)
+
+
+def test_scanner_sees_strings_after_a_url_and_skips_real_comments(tmp_path, monkeypatch):
+    """Edge case: a '//' inside a string literal (a URL) is not a comment start. The scanner must still
+    check that literal, while a real trailing // comment stays ignored."""
+    ui = tmp_path / "ui.dart"
+    ui.write_text(
+        "const a = 'see https://example.com for colour presets';\n"  # hit: UK word after a URL
+        "const b = \"https://example.com/behaviour\";\n"  # hit: UK word in the URL path text
+        "const c = 'plain text'; // 'colour' in a comment is never shown\n"  # no hit
+        "const d = 'https://example.com'; // fine\n",  # no hit
+        encoding="utf-8",
+    )
+    shots = tmp_path / "shots"
+    shots.mkdir()
+    (shots / "manifest.json").write_text('{"shots": []}', encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    monkeypatch.setattr(sys.modules[__name__], "SHOTS", shots)
+    monkeypatch.setattr(sys.modules[__name__], "UI_FILES", ["ui.dart"])
+    hits = _uk_hits()
+    print(f"synthetic hits: {len(hits)} (expected 2)")
+    for h in hits:
+        print("  " + h)
+    assert [h.split(":")[1] for h in hits] == ["1", "2"], hits
