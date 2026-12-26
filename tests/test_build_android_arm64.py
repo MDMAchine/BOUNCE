@@ -141,5 +141,67 @@ class StaticPkgConfigLinkTest(unittest.TestCase):
         self.assertIn("-logg", libs, "static vorbis link line is missing -logg (oggpack_* unresolved)")
 
 
+# Dry-run: PowerShell's own parser reads the script (nothing runs: no NDK, no MSYS2, no build). The AST gives
+# the param block, the $Libs build order, the $Steps keys and the outer->inner (run_heavy) command line.
+_PS_DRY = r"""
+$ErrorActionPreference = 'Stop'
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:BA_DRY_PS1, [ref]$t, [ref]$e)
+function Get-Assign($name) {
+  @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq $name }, $true))[0]
+}
+$steps = (Get-Assign 'Steps').FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true) |
+  Select-Object -First 1
+[ordered]@{
+  errors = @($e | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" })
+  params = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+  libs   = @((Get-Assign 'Libs').Right.Expression.SafeGetValue())
+  steps  = @($steps.KeyValuePairs | ForEach-Object { $_.Item1.Value })
+  cmd    = (Get-Assign 'cmd').Right.Extent.Text
+} | ConvertTo-Json -Compress -Depth 3
+"""
+
+
+def _ps_dry_run(path):
+    import json, os, shutil, subprocess
+    exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not exe:
+        raise unittest.SkipTest("no PowerShell on PATH")
+    r = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", _PS_DRY], capture_output=True, text=True,
+                       env={**os.environ, "BA_DRY_PS1": str(path)}, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+class BuildAndroidArm64DryRun(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.d = _ps_dry_run(PS1)
+        print(f"\n[ps1 dry-run] errors={len(cls.d['errors'])} params={cls.d['params']} libs={cls.d['libs']} "
+              f"steps={cls.d['steps']}")
+
+    def test_parses_with_zero_errors(self):
+        self.assertEqual(self.d["errors"], [])
+
+    def test_param_block(self):
+        self.assertEqual(self.d["params"], ["Root", "Jobs", "Api", "Ndk", "Only", "Inner"])
+
+    def test_every_lib_has_a_step_in_dependency_order(self):
+        libs = self.d["libs"]
+        self.assertEqual(sorted(libs), sorted(LIBS))
+        self.assertEqual(sorted(self.d["steps"]), sorted(libs), "a lib with no $Steps entry fails; a step not in $Libs never runs")
+        pos = {lib: i for i, lib in enumerate(libs)}
+        self.assertLess(pos["ogg"], pos["vorbis"], "vorbis links libogg")
+        for dep in ("ogg", "vorbis", "opus", "soxr", "lame"):
+            self.assertLess(pos[dep], pos["ffmpeg"], f"ffmpeg links {dep}, so {dep} must build first")
+
+    def test_outer_call_forwards_every_param_to_inner(self):
+        cmd = self.d["cmd"]
+        for flag in ("-Inner", "-Root", "-Jobs $Jobs", "-Api $Api", "-Ndk", "$onlyArg"):
+            self.assertIn(flag, cmd, f"run_heavy inner command drops {flag}: {cmd}")
+
+
 if __name__ == "__main__":
     unittest.main()
