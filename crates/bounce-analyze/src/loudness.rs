@@ -199,9 +199,15 @@ impl Meter {
         self.blocks.iter().copied().fold(f64::NEG_INFINITY, |m, p| m.max(Self::lufs(p)))
     }
 
-    /// True peak in dBTP (max over channels; never below the sample peak).
+    /// True peak in dBTP (max over channels; never below the sample peak). Digital silence is
+    /// -inf dBTP, like integrated loudness (JSON reports it as null), never a finite sentinel.
     pub fn true_peak_dbtp(&self) -> f64 {
-        20.0 * self.tp_max.max(self.sp_max).max(1e-300).log10()
+        let p = self.tp_max.max(self.sp_max);
+        if p > 0.0 {
+            20.0 * p.log10()
+        } else {
+            f64::NEG_INFINITY
+        }
     }
 
     pub fn true_peak_linear(&self) -> f64 {

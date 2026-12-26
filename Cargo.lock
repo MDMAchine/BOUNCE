@@ -79,6 +79,10 @@ dependencies = [
 [[package]]
 name = "bounce-testkit"
 version = "0.1.0"
+dependencies = [
+ "bounce-analyze",
+ "bounce-dsp",
+]
 
 [[package]]
 name = "cc"

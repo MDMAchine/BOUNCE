@@ -8,3 +8,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+
+[dev-dependencies]
+bounce-dsp.workspace = true
+bounce-analyze.workspace = true
