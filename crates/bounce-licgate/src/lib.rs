@@ -10,12 +10,42 @@ use std::path::Path;
 
 pub const REQUIRED_LICENSE: &str = "LGPL version 2.1 or later";
 
-/// Configure switches that must never appear in a BOUNCE-shipped FFmpeg.
+/// Configure switches that must never appear in a BOUNCE-shipped FFmpeg (hyphen spelling; FFmpeg's
+/// configure maps '-' to '_', so tokens are normalised before matching).
 pub const BANNED_SWITCHES: &[&str] = &[
     "--enable-gpl",
     "--enable-nonfree",
     "--enable-version3",
     "--enable-libfdk-aac",
+    // GPL-only external libraries.
+    "--enable-libx264",
+    "--enable-libx265",
+    "--enable-libxvid",
+    "--enable-librubberband",
+    "--enable-libvidstab",
+    "--enable-frei0r",
+    "--enable-libcdio",
+    "--enable-libdavs2",
+    "--enable-libxavs",
+    "--enable-libxavs2",
+    // Non-free libraries / SDKs.
+    "--enable-decklink",
+    "--enable-libtls",
+    "--enable-libnpp",
+    "--enable-cuda-nvcc",
+    "--enable-cuda-sdk",
+];
+
+/// Third-party notices a BOUNCE package must carry: (component, SPDX licence, licence text path
+/// relative to the notices file). LGPL and BSD both require the notice + licence text to ship.
+pub const REQUIRED_NOTICES: &[(&str, &str, &str)] = &[
+    ("FFmpeg", "LGPL-2.1-or-later", "LICENSES/FFmpeg-LGPL-2.1.txt"),
+    ("LAME", "LGPL-2.0-or-later", "LICENSES/LAME-LGPL-2.0.txt"),
+    ("libsoxr", "LGPL-2.1-or-later", "LICENSES/libsoxr-LICENCE.txt"),
+    ("libopus", "BSD-3-Clause", "LICENSES/libopus-BSD-3.txt"),
+    ("libogg", "BSD-3-Clause", "LICENSES/libogg-BSD-3.txt"),
+    ("libvorbis", "BSD-3-Clause", "LICENSES/libvorbis-BSD-3.txt"),
+    ("Monkey's Audio", "BSD-3-Clause", "LICENSES/MonkeysAudio-BSD-3.txt"),
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -30,6 +60,7 @@ pub struct Report {
 pub enum Violation {
     License { lib: &'static str, found: String },
     Switch(String),
+    Notice(String),
 }
 
 impl std::fmt::Display for Violation {
@@ -37,7 +68,57 @@ impl std::fmt::Display for Violation {
         match self {
             Violation::License { lib, found } => write!(f, "{lib} reports licence '{found}', need '{REQUIRED_LICENSE}'"),
             Violation::Switch(s) => write!(f, "configure line contains banned switch {s}"),
+            Violation::Notice(s) => write!(f, "third-party notices: {s}"),
         }
+    }
+}
+
+/// Checks a THIRD_PARTY_NOTICES.md text: every [`REQUIRED_NOTICES`] component needs a table row
+/// naming its licence and licence-text path, and no row may declare a GPL or non-free licence.
+/// `base` (the notices file's folder) also requires each referenced licence text to exist.
+pub fn check_notices(text: &str, base: Option<&Path>) -> Vec<Violation> {
+    let rows: Vec<Vec<String>> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('|') && !l.starts_with("|-") && !l.starts_with("|:"))
+        .map(|l| l.trim_matches('|').split('|').map(|c| c.trim().to_string()).collect())
+        .collect();
+    let mut v = Vec::new();
+    for (comp, lic, path) in REQUIRED_NOTICES {
+        match rows.iter().find(|r| r.first().is_some_and(|c| c.contains(comp))) {
+            None => v.push(Violation::Notice(format!("no row for {comp} ({lic})"))),
+            Some(r) => {
+                let lic_cell = r.get(1).map(String::as_str).unwrap_or("");
+                if lic_cell != *lic {
+                    v.push(Violation::Notice(format!("{comp} row licence is '{lic_cell}', need '{lic}'")));
+                }
+                if !r.iter().any(|c| c.contains(path)) {
+                    v.push(Violation::Notice(format!("{comp} row does not reference {path}")));
+                }
+                if let Some(b) = base {
+                    if !b.join(path).is_file() {
+                        v.push(Violation::Notice(format!("{comp} licence text {path} is missing")));
+                    }
+                }
+            }
+        }
+    }
+    for r in &rows {
+        let lic = r.get(1).map(|c| c.to_ascii_lowercase()).unwrap_or_default();
+        let gpl = lic.replace("lgpl", "").contains("gpl");
+        let nonfree = lic.contains("non-free") || lic.contains("nonfree") || lic.contains("proprietary");
+        if gpl || nonfree {
+            v.push(Violation::Notice(format!("row '{}' declares licence '{}'", r[0], r[1])));
+        }
+    }
+    v
+}
+
+/// File variant of [`check_notices`]; an unreadable or missing file is itself a violation (fail closed).
+pub fn check_notices_file(path: &Path) -> Vec<Violation> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => check_notices(&t, path.parent()),
+        Err(e) => vec![Violation::Notice(format!("{}: {e}", path.display()))],
     }
 }
 
@@ -52,7 +133,8 @@ pub fn evaluate(r: &Report) -> Vec<Violation> {
     // Token match, so "--disable-gpl" never trips "--enable-gpl".
     for tok in r.configuration.split_whitespace() {
         let t = tok.trim_matches(|c| c == '"' || c == '\'');
-        if BANNED_SWITCHES.contains(&t) {
+        // FFmpeg's configure treats '_' and '-' alike in option names (--enable-libfdk_aac works).
+        if BANNED_SWITCHES.contains(&t.replace('_', "-").as_str()) {
             v.push(Violation::Switch(t.to_string()));
         }
     }
