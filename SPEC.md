@@ -229,6 +229,7 @@ Windows only:  --enable-mediafoundation --enable-encoder=aac_mf
    - in at least 80% of loud frames, the edge falls within +/- 250 Hz of `fc`. Lossy cutoffs are stable frame to frame; natural decay moves with the content.
 4. The verdict is Clean, Suspicious or Likely transcode, with the cutoff and an estimated source bitrate class (about 16k means 128k, about 19k means 192k, about 20k means 256/320k).
 5. Lossy to lossless warning: it fires when the source codec is lossy (by codec ID) **or** a "lossless" source gets a Likely transcode verdict. The UI warns before the job starts.
+6. Unit tests (`crates/bounce-analyze/tests/bandwidth.rs`, no codec in the loop): full-band pink is Clean; pink brickwalled at 16 kHz and 20 kHz reads Likely transcode within +/- 0.5 kHz, with all five thresholds met and the 128k / 256-320k class; dark ambient (bilinear 12 dB/oct at 4 kHz) is Clean. Its slope can read over 60 dB/oct near Nyquist, so gate 3 (flat floor above `fc`) is the guard that rejects it.
 
 ### 5.5 Gapless sample accuracy
 | Output | Mechanism |
