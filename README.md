@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/bounce_header_animated.svg" alt="BOUNCE - Offline Studio Audio Converter by MDMAchine Audio" width="100%" />
+</p>
+
 # BOUNCE
 
 **Offline, open-source pro-audio converter for Windows** *(Android in progress)*, built by [**MDMAchine Audio**](https://mdmachine.audio).
