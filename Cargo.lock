@@ -44,6 +44,7 @@ dependencies = [
 name = "bounce-dsp"
 version = "0.1.0"
 dependencies = [
+ "bounce-codec",
  "bounce-testkit",
 ]
 
