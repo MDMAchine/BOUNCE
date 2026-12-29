@@ -25,6 +25,7 @@ import com.mdmachine.bounce.queue.QueueHost
 import com.mdmachine.bounce.queue.ServiceType
 import com.mdmachine.bounce.queue.Status
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -57,6 +58,16 @@ class BounceService : Service() {
         var host: QueueHost? = null
             private set
 
+        private val eventListeners = CopyOnWriteArrayList<(Map<String, Any?>) -> Unit>()
+
+        fun addEventListener(listener: (Map<String, Any?>) -> Unit) {
+            eventListeners += listener
+        }
+
+        fun removeEventListener(listener: (Map<String, Any?>) -> Unit) {
+            eventListeners -= listener
+        }
+
         fun journalFile(ctx: Context) = File(ctx.filesDir, "queue/queue.journal")
 
         fun intent(ctx: Context, action: String) = Intent(ctx, BounceService::class.java).setAction(action)
@@ -66,10 +77,12 @@ class BounceService : Service() {
     private var inForeground = false
     private val main = Handler(Looper.getMainLooper())
 
-    /** Conversion over JNI is not exposed yet: jobs fail with the engine line instead of hanging the queue. */
-    private class NativeEngine(private val info: String) : Engine {
-        override fun convert(job: Job, shouldStop: () -> Boolean): JobResult =
-            JobResult.Failed("conversion not available yet ($info)")
+    /** Executes real native conversion/analysis jobs through libbounce_core_ffi.so via JNI. */
+    private class NativeEngine : Engine {
+        override fun convert(job: Job, shouldStop: () -> Boolean): JobResult {
+            if (shouldStop()) return JobResult.Stopped
+            return BounceNative.convert(job.input, job.preset)
+        }
     }
 
     override fun onCreate() {
@@ -83,11 +96,32 @@ class BounceService : Service() {
         worker = Executors.newSingleThreadExecutor()
         host = QueueHost(
             BatchQueue(FileJournal(journalFile(this))),
-            NativeEngine(info),
+            NativeEngine(),
             launch = { worker.execute(it) },
-            onStatus = { post(it) },
+            onStatus = { s ->
+                post(s)
+                emitEvent(s)
+            },
             onIdle = { main.post { leave(null) } },
         )
+    }
+
+    private fun emitEvent(s: Status) {
+        val h = host ?: return
+        val payload = mapOf(
+            "status" to mapOf(
+                "text" to s.text,
+                "resumable" to s.resumable,
+                "running" to h.running,
+                "paused" to h.pauseReason?.name,
+            ),
+            "jobs" to h.snapshot(),
+        )
+        main.post {
+            for (listener in eventListeners) {
+                listener(payload)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

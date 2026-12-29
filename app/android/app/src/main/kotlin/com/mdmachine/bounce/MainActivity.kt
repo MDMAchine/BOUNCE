@@ -6,6 +6,7 @@ package com.mdmachine.bounce
 
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 /**
@@ -44,6 +45,30 @@ class MainActivity : FlutterActivity() {
                     result.error("${call.method}_failed", t.toString(), null)
                 }
             }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "com.mdmachine.bounce/events")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                private var listener: ((Map<String, Any?>) -> Unit)? = null
+
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+                    val cb: (Map<String, Any?>) -> Unit = { payload -> events.success(payload) }
+                    listener = cb
+                    BounceService.addEventListener(cb)
+                    // Emit current state immediately (live service or restored journal).
+                    val h = liveOrJournal()
+                    events.success(
+                        mapOf(
+                            "status" to h.handle("status", null),
+                            "jobs" to h.snapshot(),
+                        )
+                    )
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    listener?.let { BounceService.removeEventListener(it) }
+                    listener = null
+                }
+            })
     }
 
     private fun send(action: String, extras: android.content.Intent.() -> Unit = {}) {
