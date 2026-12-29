@@ -5,3 +5,6 @@
 /app/.dart_tool/
 *.part
 /app/android/app/src/main/jniLibs/
+.claude/
+.agents/
+tools/_probe_tmp/

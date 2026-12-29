@@ -19,7 +19,7 @@
                           from CurrentUser\My and LocalMachine\TrustedPeople. Nothing else is touched.
     -Status   (any)       Read-only report. Exit 0 = ready to sign and install, 1 = not ready.
 
-  The cert is for this machine only. Public releases need a real code-signing cert (HELD_FOR_ALEX).
+  The cert is for this machine only. Public releases require a real code-signing certificate.
 
 .EXAMPLE
   # From an elevated PowerShell (same Windows account you build with):
