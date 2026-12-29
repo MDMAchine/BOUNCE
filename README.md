@@ -1,6 +1,6 @@
 # BOUNCE
 
-**Offline, open-source pro-audio converter for Windows** *(Android in progress)* — built by [**MDMAchine Audio**](https://mdmachine.audio).
+**Offline, open-source pro-audio converter for Windows** *(Android in progress)*, built by [**MDMAchine Audio**](https://mdmachine.audio).
 
 **Zero telemetry. Zero bloat.** No ads, no accounts, no paywalls, and no network calls at runtime. BOUNCE converts and analyzes your audio locally on your machine and sends nothing anywhere. The only outbound link in the app is the footer credit, which opens only when you click it.
 
@@ -30,11 +30,17 @@ Most free audio converters bundle adware, silently truncate bit-depth, ignore ga
 
 ---
 
-## Quickstart (CLI & Desktop App)
+## Download & Quickstart
 
+### Portable Windows x64 Release
+1. Download `BOUNCE-v0.1.0-win-x64-portable.zip` (and `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/MDMAchine/BOUNCE/releases).
+2. Verify the archive checksum if desired (`Get-FileHash BOUNCE-v0.1.0-win-x64-portable.zip -Algorithm SHA256`).
+3. Extract the zip to any folder and run `bounce.exe` (no installer required).
+
+### Using BOUNCE (Desktop & CLI)
 - **Desktop App:** Launch `bounce.exe`, drag files or folders from Explorer, pick a built-in or custom preset (FLAC, MP3, WAV, Opus, AAC, etc.), and click **Start**.
 - **Explorer Context Menu:** Right-click any audio files in Windows Explorer and choose **Open in BOUNCE** to queue them as a single batch.
-- **CLI:** `bounce-cli` shares the exact same Rust engine (`bounce-cli --help`, `bounce-cli libs` to inspect loaded LGPL codec versions and licenses).
+- **CLI:** `bounce-cli.exe` shares the exact same Rust engine (`bounce-cli --help`, `bounce-cli libs` to inspect loaded LGPL codec versions and licenses).
 
 ---
 
@@ -85,9 +91,11 @@ See [`app/README.md`](app/README.md) for Flutter runner details and [`SPEC.md`](
 
 ---
 
-## Built by MDMAchine Audio
+## More from MDMAchine Audio
 
-If BOUNCE saves you time in the studio, check out our flagship audio plugins and tools at **[https://mdmachine.audio](https://mdmachine.audio)**.
+If BOUNCE saves you time in the studio, check out our other audio tools and plugins:
 
-- **Website:** <https://mdmachine.audio>
+- **[MDMAchine Audio](https://mdmachine.audio)** - Flagship audio plugins and studio tools
+- **[BALANCE](https://github.com/MDMAchine/BALANCE)** - Free, open-source studio loudness and balance meter
+- **[HOT-Step LINK](https://github.com/MDMAchine/hs-link)** - Open-source MIDI/step-sequencer link utility
 - **Support & Feedback:** <support@mdmachine.audio>

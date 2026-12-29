@@ -2,8 +2,8 @@
 
 Offline, open-source audio converter for **Windows and Android**. No ads, no telemetry, no paywalls, and no network calls at runtime. Dark machined studio UI. It also sends traffic to `mdmachine.audio` (one About screen; BALANCE and HOT-STEP LINK are its siblings).
 
-Status: **Phase 0, waiting for GO.** No app code exists yet.
-Fences: work only in `C:\Projects\BOUNCE\` (disposable build scratch goes in `C:\MD_FastScratch\bounce_build\`). Local commits only, as `MDMAchine`. No push, repo, release or deploy without a written GO. No sub-agents. No GPU. Clean-room: no proprietary MDMAchine headers or internal terms.
+Status: **Architecture & implementation specification.**
+Scope: local offline builds with disposable build scratch outside the repo. Clean-room MPL-2.0 codebase with dynamically linked LGPL codec libraries.
 
 ---
 
@@ -25,7 +25,7 @@ Fences: work only in `C:\Projects\BOUNCE\` (disposable build scratch goes in `C:
 | WSL | present | One unrelated distro exists; we never touch it |
 | ffmpeg/ffprobe | 8.0.1 gyan `full_build` | **GPL** (`--enable-gpl --enable-version3`, x264/x265). **Never linked or shipped.** Used only on this dev box as an oracle decoder in tests |
 | Python | 3.13.0 | Helper scripts only |
-| Scratch | `C:\MD_FastScratch` exists | `bounce_build\` is created on first use |
+| Scratch | External build scratch directory | Created on first use |
 | CPU | 16 logical | Helpers and tests pinned to `0xFF00` (threads 8 to 15). Builds run at BelowNormal through `run_heavy.ps1` |
 
 **Builds today with no installs:** Flutter Win/Android, MSVC C++/COM, MSIX tooling, NDK, Docker.
@@ -67,7 +67,7 @@ third_party/           Dockerfiles, pinned tarball SHA-256s, configure lines, RE
 tests/                 deterministic signal generator, committed small fixtures, oracle harness
 tools/                 bounce_heavy.ps1 (BelowNormal + 0xFF00 + run_heavy.ps1), env setup
 ```
-Cargo target dir and Docker outputs go in `C:\MD_FastScratch\bounce_build\`, so nothing large lands in the repo.
+Cargo target dir and Docker outputs go in an external build scratch directory, so nothing large lands in the repo.
 
 ---
 

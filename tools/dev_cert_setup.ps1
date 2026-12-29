@@ -23,9 +23,9 @@
 
 .EXAMPLE
   # From an elevated PowerShell (same Windows account you build with):
-  & C:\Projects\BOUNCE\tools\dev_cert_setup.ps1 -Install
-  & C:\Projects\BOUNCE\tools\dev_cert_setup.ps1 -Status
-  & C:\Projects\BOUNCE\tools\dev_cert_setup.ps1 -Remove
+  & .\tools\dev_cert_setup.ps1 -Install
+  & .\tools\dev_cert_setup.ps1 -Status
+  & .\tools\dev_cert_setup.ps1 -Remove
 #>
 [CmdletBinding(DefaultParameterSetName = 'Status')]
 param(
